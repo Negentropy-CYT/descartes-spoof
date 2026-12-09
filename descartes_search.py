@@ -563,11 +563,17 @@ class Search:
         next_prime: uint64_t
         supplier_ready: cython.bint = False
         depth: cython.int = len(cython.cast(tuple, factors))
+        group_left: cython.int = 0
+        last_group: cython.bint = False
+        lo: cython.int
+        hi: cython.int
+        probe: cython.int
+        probe_prime: object
         self.depth_slot[0] = depth
         if start_p > stop_p:
             return
         try:
-            while True:
+            while group_left or not last_group:
                 if prime_index < prime_count:
                     p = primes[prime_index]
                     prime_index += 1
@@ -589,7 +595,32 @@ class Search:
                     p = next_prime
                 if p > stop_p:
                     break
-                if not possible(p, limit, numerator, denominator):
+                if cython.compiled:
+                    if not group_left:
+                        # Look ahead only within the current prime table or iterator buffer.
+                        if supplier_ready:
+                            hi = min(8, supplier.size - supplier.i)
+                        else:
+                            hi = min(8, prime_count - prime_index + 1)
+                        lo = 0
+                        probe = hi - 1
+                        # Passing primes form a prefix. Try the last one before bisecting.
+                        while lo < hi:
+                            if supplier_ready:
+                                probe_prime = supplier.primes[supplier.i + probe]
+                            else:
+                                probe_prime = primes[prime_index - 1 + probe]
+                            if probe_prime <= stop_p and possible(probe_prime, limit, numerator, denominator):
+                                lo = probe + 1
+                            else:
+                                hi = probe
+                                last_group = True
+                            probe = (lo + hi) // 2
+                        group_left = lo
+                        if not group_left:
+                            break
+                    group_left -= 1
+                elif not possible(p, limit, numerator, denominator):
                     break
                 # A prime-range yield works even when almost no child can
                 # recurse (the heavy path is candidate scanning itself).
