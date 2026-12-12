@@ -81,7 +81,7 @@ def owner_tag(count: int, owned: list[int]) -> str:
         return ''
     if len(owned) > 1 and owned == list(range(owned[0], owned[-1] + 1)):
         return 's' + str(owned[0]) + '-' + str(owned[-1])
-    return 's' + '-'.join(map(str, owned))
+    return 's' + '_'.join(map(str, owned))
 
 
 def shard_selection(text: str, count: int) -> str:

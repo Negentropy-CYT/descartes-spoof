@@ -44,6 +44,11 @@ PRIME_TABLE_CAP = FACTOR_TRIAL_CAP if cython.compiled else 2**32 - 1
 PRIME_CAP_LIMIT = 2**64 - 1 if cython.compiled else 2**32
 
 
+def require_flint():
+    if fmpz is None:
+        raise RuntimeError("search requires python-flint (cannot import flint.fmpz)")
+
+
 def primality(n):
     """Return 'prime', 'composite', or 'unknown', with proven prime results."""
     if n < 2:
@@ -235,6 +240,30 @@ class SearchYield(Exception):
         super().__init__('search yielded remaining work')
 
 
+def recursive_prime_limit(budget, obligations, first_child, stop):
+    """Bound the smaller of two new primes given all prime factors of C.
+
+    The budget bounds D / lcm(A, C). If neither prime divides C, both
+    squares must fit in that budget, giving the initial fourth-root bound.
+    """
+    upper = isqrt(isqrt(budget))
+    min_larger_cost = budget + 1
+    for r, full_power, _ in reversed(obligations):
+        if r <= upper or r < first_child:
+            break
+        # The part of r^2 missing from lcm(A, C) is r^2 / gcd(r^2, C).
+        cost = r if full_power == r else 1
+        if cost * min_larger_cost <= budget:
+            candidate = r
+        else:
+            # Pair r with a smaller prime outside C. Smaller divisors of C
+            # are considered later in this descending scan.
+            candidate = min(r, isqrt(budget // cost))
+        upper = max(upper, candidate)
+        min_larger_cost = min(min_larger_cost, cost)
+    return min(stop, upper)
+
+
 @cython.cclass
 class Search:
     bound = cython.declare(object, visibility="public")
@@ -256,6 +285,7 @@ class Search:
     assist_poll = cython.declare(cython.uint, visibility="public")
 
     def __init__(self, bound, prime_cap, node_cap, primes=None):
+        require_flint()
         self.bound = bound
         self.cap = prime_cap
         self.node_cap = node_cap
@@ -322,9 +352,6 @@ class Search:
         primes: cython.const_uint[::1]
         prime_index: cython.Py_ssize_t
         prime_count: cython.Py_ssize_t
-        supplier: primesieve_iterator
-        next_prime: uint64_t
-        supplier_ready: cython.bint = False
 
         if self.nodes >= self.node_cap:
             self.stopped = True
@@ -417,17 +444,12 @@ class Search:
         # A known prime q < first_child absent from A cannot enter Q later.
         # sigma(A) divides sigma(Q), so q^v_q(C) must divide m.
         forced = 1
-        if sigma_primes is not None:
-            for q in sigma_primes:
-                if q >= first_child:
-                    break
-                if a % q:
-                    residual = c
-                    while residual % q == 0:
-                        residual //= q
-                        forced *= q
+        for q, full, _ in obligations:
+            if q >= first_child:
+                break
+            forced *= full
         # Consume inherited factors from the largest down as the bound tightens.
-        factor_index = len(sigma_primes) - 1 if sigma_primes is not None else -1
+        pending = len(obligations)
         while True:
             # If the forced part is prime, a composite m needs another prime
             # factor. Every such factor is at least r by gcd(m,A)=1.
@@ -452,15 +474,11 @@ class Search:
             max_p = isqrt(limit)
             if max_p < 3 or max_p < first_child:
                 return
-            if factor_index < 0 or sigma_primes[factor_index] <= max_p:
+            if not pending or obligations[pending - 1][0] <= max_p:
                 break
-            while factor_index >= 0 and sigma_primes[factor_index] > max_p:
-                q = sigma_primes[factor_index]
-                residual = c
-                while residual % q == 0:
-                    residual //= q
-                    forced *= q
-                factor_index -= 1
+            while pending and obligations[pending - 1][0] > max_p:
+                pending -= 1
+                forced *= obligations[pending][1]
 
         # For p not dividing C, delta is coprime to p and must divide A.
         # If f(p)=delta>0, then f(p+1)-f(p)>C>=A. Moreover f(p)<0
@@ -488,61 +506,16 @@ class Search:
         # I(final)>=2*M/(M+1). This exact integer test is necessary.
         if possible(max(self.cap + 1, last + 2), limit, numerator, denominator):
             self.open_branch += 1
-        # Preserve the original native hot path when assistance is explicitly
-        # disabled. No continuation tuple, helper calls, or IPC polling.
-        if self.assist_check is None:
-            prime_index = bisect_left(self.primes, first_child)
-            try:
-                while True:
-                    if prime_index < prime_count:
-                        p = primes[prime_index]
-                        prime_index += 1
-                    else:
-                        if not cython.compiled:
-                            break
-                        if not supplier_ready:
-                            start = max(3, first_child, PRIME_TABLE_CAP + 1)
-                            if start > self.cap or not possible(
-                                start, limit, numerator, denominator
-                            ):
-                                break
-                            primesieve_init(cython.address(supplier))
-                            supplier_ready = True
-                            primesieve_jump_to(cython.address(supplier), start, self.cap)
-                        next_prime = primesieve_next_prime(cython.address(supplier))
-                        if supplier.is_error:
-                            raise RuntimeError("primesieve generation failed")
-                        p = next_prime
-                        if p > self.cap:
-                            break
-                    if not possible(p, limit, numerator, denominator):
-                        break
-                    p2 = p * p
-                    pp, sp = p2, 1 + p + p2
-                    p_next_sq = (p + 2) * (p + 2)
-                    e = 1
-                    while pp * p_next_sq <= limit:
-                        # Selected prime exponents cannot increase in a completion.
-                        # Any overlap contributed by sp must fit the remaining budget.
-                        if selected == 1 or remaining_selected % gcd(sp, a) == 0:
-                            self.visit(
-                                a * pp, c * sp, p,
-                                factors + ((p, 2 * e),), next_sigma, sp
-                            )
-                            self.depth_slot[0] = depth
-                        if self.stopped:
-                            return
-                        sp = p2 * sp + p + 1
-                        pp *= p2
-                        e += 1
-            finally:
-                if cython.compiled and supplier_ready:
-                    primesieve_free_iterator(cython.address(supplier))
+        budget = (self.bound - 1) // lcm_prefix
+        stop_p = min(self.cap, isqrt(max_p))
+        if next_sigma is not None:
+            stop_p = recursive_prime_limit(budget, obligations, first_child, stop_p)
+        if stop_p < first_child:
             return
         self.scan_children(
             a, c, last, factors, sigma_factors, new_sigma,
             limit, numerator, denominator, selected, remaining_selected,
-            next_sigma, first_child, 1, min(self.cap, isqrt(isqrt(limit)))
+            next_sigma, first_child, 1, stop_p
         )
 
     @cython.ccall
@@ -572,6 +545,8 @@ class Search:
         self.depth_slot[0] = depth
         if start_p > stop_p:
             return
+        required = c // selected
+        budget = (self.bound - 1) // (a * required)
         try:
             while group_left or not last_group:
                 if prime_index < prime_count:
@@ -643,7 +618,9 @@ class Search:
                     pp = pow(p, 2 * e)
                     sp = (pow(p, 2 * e + 1) - 1) // (p - 1)
                 while pp * p_next_sq <= limit:
-                    if selected == 1 or remaining_selected % gcd(sp, a) == 0:
+                    overlap = gcd(a, sp)
+                    if (selected == 1 or remaining_selected % overlap == 0) and (
+                            pp * sp <= budget * overlap or (required % p == 0 and pp * sp <= budget * overlap * gcd(pp, required))):
                         if self._should_yield():
                             rest = self._split_remaining(
                                 (a, c, last, factors, sigma_factors, new_sigma),

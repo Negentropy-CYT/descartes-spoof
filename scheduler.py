@@ -189,10 +189,12 @@ def verify_state(state, identity, owned):
 
 
 def run(args):
+    # Fail before --fresh clears checkpoints or a result is removed.
+    core.require_flint()
     owned = parse_owned(args.owned, args.shards)
     owner_tag = ('s' + (str(owned[0]) + '-' + str(owned[-1])
                         if len(owned) > 1 and owned[-1] - owned[0] + 1 == len(owned)
-                        else '-'.join(map(str, owned)))) if args.shards > 1 else ''
+                        else '_'.join(map(str, owned)))) if args.shards > 1 else ''
     log = RunLog(args.output_dir, owner_tag, make_identity(args), owned, args.device_id)
     try:
         return _run_search(args, owned, owner_tag, log)
@@ -496,8 +498,14 @@ def _run_search(args, owned, owner_tag, log):
                     commit_batch(batch_id, counts, limited, lines, unresolved)
         periodic()
 
+    def check_frontier():
+        # An unresolved factor can change the task order on every shard.
+        if root.open_factor:
+            raise RuntimeError('incomplete frontier factorization: cannot assign reliable batch IDs')
+
     def submit(batch):
         nonlocal global_batch, local_batch
+        check_frontier()
         batch_id = global_batch
         global_batch += 1
         if batch_id % args.shards not in owned_set:
@@ -529,6 +537,7 @@ def _run_search(args, owned, owner_tag, log):
         root_output = base._HitTee(frontier_hit)
         with contextlib.redirect_stdout(root_output):
             root.visit(1, 1, 1, ())
+        check_frontier()  # The last prefix may produce no batch.
         held_lines = root_output.getvalue().splitlines()
         if root.batch and not root.stopped:
             batch, root.batch = root.batch, []
