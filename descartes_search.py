@@ -370,16 +370,20 @@ class Search:
         lcm_prefix = a * required
         if lcm_prefix >= self.bound or (selected != 1 and gcd(required, selected) != 1):
             return
-        if (sigma_factors is not None and factors and factors[-1][1] == 2
-                and lcm_prefix * (last + 2) >= self.bound):
-            # In any strict extension, each later prime r must satisfy r^2 | c:
-            # lcm(A,c) divides D, but D/lcm(A,c) < last+2 <= r and r does not divide A.
-            # Its square exceeds last^2+last+1, so r also divides the parent sigma.
-            for parent_prime in sigma_factors:
-                if parent_prime > last and c % (parent_prime * parent_prime) == 0:
-                    break
-            else:
-                return
+        if sigma_factors is not None and factors and factors[-1][1] == 2:
+            lower = last + 2
+            scaled = lcm_prefix * lower
+            if (scaled >= self.bound
+                    or (scaled * lower >= self.bound and t * lower >= 3 * a)):
+                # Without r^2 | c, each new prime r costs at least r beyond lcm(A,c).
+                # Below lower^2 only one r^2 can follow, with r dividing c exactly
+                # once and t*r < 3*a. Since r^2 > last^2+last+1, any r with
+                # r^2 | c must divide the parent sigma.
+                for parent_prime in sigma_factors:
+                    if parent_prime > last and c % (parent_prime * parent_prime) == 0:
+                        break
+                else:
+                    return
         # gcd(m+1,A) must fit the selected-prime exponent budget left by c.
         remaining_selected = a // selected
 
