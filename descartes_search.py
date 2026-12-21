@@ -196,6 +196,9 @@ def square_obligations(a, c, known_primes):
     for q in known_primes:
         if a % q == 0:
             continue
+        if c % (q * q):
+            obligations.append((q, q, q))
+            continue
         residual, exponent = c, 0
         while residual % q == 0:
             residual //= q
@@ -213,7 +216,7 @@ def remaining_square_limit(bound, a, minimum_m, forced, obligations):
     """
     required = 1
     for q, full_power, root_power in obligations:
-        required *= full_power if forced % q == 0 else root_power
+        required *= full_power if full_power == root_power or forced % q == 0 else root_power
     root_limit = (bound - 1) // a // required
     return min((bound - 1) // minimum_m // a, root_limit * root_limit)
 
