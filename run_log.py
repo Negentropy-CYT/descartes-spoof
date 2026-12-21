@@ -4,6 +4,7 @@ The logging file is not validated or read when a search starts/resumes: even a
 truncated/malformed previous record is irrelevant to search correctness.
 """
 from __future__ import annotations
+from contextlib import suppress
 import json
 from pathlib import Path
 import socket
@@ -26,7 +27,7 @@ class RunLog:
             'owner_tag': owner_tag, 'session_id': self.session,
         }
         self.path = Path(directory) / ((owner_tag or 'run') + '.log')
-        self.console = sys.stdout  # stable during redirect_stdout in frontier generation
+        self.console = sys.stdout
         self._file = None
         self._warned = False
         self._depth_started = False
@@ -43,18 +44,11 @@ class RunLog:
             self._file_failed(err)
 
     def _console(self, message):
-        try:
+        with suppress(Exception):  # Logging failures must not abort the search.
             print(message, file=self.console, flush=True)
-        except Exception:
-            pass  # Console/log failure is not a reason to interrupt the search.
 
     def _file_failed(self, error):
-        if self._file is not None:
-            try:
-                self._file.close()
-            except Exception:
-                pass
-        self._file = None
+        self.close()
         if not self._warned:
             self._warned = True
             self._console(f'LOG_WARNING file logging unavailable ({type(error).__name__}); computation continues')
@@ -89,8 +83,6 @@ class RunLog:
 
     def close(self):
         if self._file is not None:
-            try:
+            with suppress(Exception):
                 self._file.close()
-            except Exception:
-                pass
             self._file = None

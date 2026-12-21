@@ -1,25 +1,33 @@
-"""Worker execution and deterministic frontier splitting.
-
-Only worker execution and streaming frontier splitting live here; no progress,
-checkpoint or result-merge logic.
-"""
+"""Adapt kernel subtrees, pause requests and results to the worker protocol."""
 from array import array
 from collections import deque
-import contextlib
-import io
+from contextlib import suppress
 import mmap
 from multiprocessing.connection import Connection
 import os
 from pathlib import Path
 import select
 import socket
+import sys
 
 import descartes_search as core
+from descartes_search import DEFAULT_BOUND, PRIME_CAP_LIMIT, automatic_prime_cap, require_flint
+
+# Public backend information used by the coordinator at startup.
+BACKEND_NAME = Path(core.__file__).name
+NATIVE_BACKEND = Path(core.__file__).suffix.lower() in ('.pyd', '.so')
 
 COUNTERS = ("nodes", "hits", "open_factor", "open_branch", "open_candidates")
 _prime_file = _prime_map = _primes = None
 _parameters = None
 DEPTH_STRIDE = 16  # 64 bytes between worker-written 32-bit integers.
+
+
+def require_continuations(bound, prime_cap, node_cap):
+    probe = core.Search(bound, prime_cap, node_cap)
+    if not hasattr(probe, 'visit_continuation') or not hasattr(probe, 'pause_requested'):
+        raise RuntimeError('native kernel lacks DFS continuation support: rebuild with build.ps1')
+
 
 def default_workers():
     if not hasattr(os, "sched_getaffinity"):
@@ -57,26 +65,24 @@ def attach_primes(path):
     _primes = core.prime_view(memoryview(_prime_map).cast("I"))
 
 
-class SplitSearch(core.Search):
+class SplitSearch(core.FrontierSearch):
+    """Batch the opaque subtrees supplied by the kernel, preserving their order."""
+
     def __init__(self, bound, prime_cap, node_cap, depth, chunksize, submit):
-        super().__init__(bound, prime_cap, node_cap, _primes)
-        self.depth = depth
+        super().__init__(bound, prime_cap, node_cap, _primes, depth, self._enqueue)
         self.chunksize = chunksize
         self.submit = submit
         self.batch = []
 
-    def visit(self, a, c, last, factors, sigma_factors=None, new_sigma=1):
-        if self.stopped or self.nodes >= self.node_cap:
-            self.stopped = True
-            return
-        # Let the kernel count and prune already abundant prefixes.
-        if len(factors) >= self.depth and 2 * a > c:
-            self.batch.append((a, c, last, factors, sigma_factors, new_sigma))
-            if len(self.batch) == self.chunksize:
-                batch, self.batch = self.batch, []
-                self.submit(batch)
-            return
-        super().visit(a, c, last, factors, sigma_factors, new_sigma)
+    def _enqueue(self, node):
+        self.batch.append(node)
+        if len(self.batch) == self.chunksize:
+            self.flush()
+
+    def flush(self):
+        if self.batch and not self.stopped:
+            batch, self.batch = self.batch, []
+            self.submit(batch)
 
 
 def initialize_worker(path, parameters):
@@ -85,34 +91,30 @@ def initialize_worker(path, parameters):
     _parameters = parameters
 
 
-class _HitTee(io.StringIO):
-    """StringIO that forwards every complete HIT line the moment it is written."""
+class ResultBuffer:
+    """Retain authoritative evidence even if live notification fails."""
 
-    def __init__(self, notify):
-        super().__init__()
-        self._notify = notify
-        self._tail = ''
-        self._warned = False
+    def __init__(self, notify=None):
+        self.lines = []
+        self.notify = notify
+        self.warned = False
 
-    def write(self, text):
-        super().write(text)
-        self._tail += text
-        while '\n' in self._tail:
-            line, self._tail = self._tail.split('\n', 1)
-            line = line.rstrip('\r')
-            if line.startswith('HIT '):
-                try:
-                    self._notify(line)
-                except Exception as error:
-                    if not self._warned:
-                        self._warned = True
-                        try:
-                            import sys
-                            print(f'LOG_WARNING live HIT notification failed ({type(error).__name__}); final evidence retained',
-                                  file=sys.stderr, flush=True)
-                        except Exception:
-                            pass  # Diagnostic failure must not abort computation.
-        return len(text)
+    def __call__(self, result):
+        line = core.format_result(result)
+        self.lines.append(line)
+        if self.notify is None or not isinstance(result, core.Hit):
+            return
+        try:
+            self.notify(line)
+        except Exception as error:
+            if not self.warned:
+                self.warned = True
+                with suppress(Exception):
+                    print(f'LOG_WARNING live HIT notification failed ({type(error).__name__}); final evidence retained',
+                          file=sys.stderr, flush=True)
+
+    def getvalue(self):
+        return '\n'.join(self.lines) + '\n' if self.lines else ''
 
 
 def search_batch(tasks, should_yield=None, assist_poll=1024, notify_hit=None, depth_slot=None):
@@ -120,41 +122,31 @@ def search_batch(tasks, should_yield=None, assist_poll=1024, notify_hit=None, de
     if depth_slot is not None:
         search.depth_slot = depth_slot
     if should_yield is not None:
-        search.assist_check = should_yield
-        search.assist_poll = assist_poll
-    output = _HitTee(notify_hit) if notify_hit is not None else io.StringIO()
-    totals = [0] * len(COUNTERS)
+        search.pause_requested = should_yield
+        search.poll_interval = assist_poll
+    search.on_result = output = ResultBuffer(notify_hit)
+    nodes = hits = open_factor = open_branch = open_candidates = 0
     limited = False
-    with contextlib.redirect_stdout(output):
-        for index, task in enumerate(tasks):
-            # Each original root task, including a continuation, owns an
-            # independent accounting fragment. No node-local work is rerun
-            # when executing a continuation.
-            search.nodes = search.hits = 0
-            search.open_factor = search.open_branch = search.open_candidates = 0
-            search.stopped = False
-            try:
-                if len(task) == 11 and task[0] == 'C':
-                    search.visit_continuation(task)
-                elif len(task) == 2 and task[0] == 'T':
-                    search.visit(*task[1])
-                else:
-                    search.visit(*task)
-            except core.SearchYield as yielded:
-                # The thrown fragment list covers everything not yet visited
-                # inside the current task. Append unstarted batch siblings.
-                rest = list(yielded.remaining)
-                rest.extend(('T', later) if len(later) == 6 else later
-                            for later in tasks[index+1:])
-                totals = [x + getattr(search, name)
-                          for x, name in zip(totals, COUNTERS)]
-                return ('YIELD', (tuple(totals), limited, output.getvalue(),
-                                  search.unresolved), rest)
-            totals = [x + getattr(search, name)
-                      for x, name in zip(totals, COUNTERS)]
-            limited |= search.stopped
-    return ('DONE', (tuple(totals), limited, output.getvalue(),
-                     len(tasks), search.unresolved))
+    rest = None
+    for index, task in enumerate(tasks):
+        try:
+            search.visit_task(task)
+        except core.SearchYield as yielded:
+            rest = list(yielded.remaining)
+            rest.extend(map(core.as_fragment, tasks[index+1:]))
+        nodes += search.nodes
+        hits += search.hits
+        open_factor += search.open_factor
+        open_branch += search.open_branch
+        open_candidates += search.open_candidates
+        if rest is not None:
+            break
+        limited |= search.stopped
+
+    counts = nodes, hits, open_factor, open_branch, open_candidates  # COUNTERS order
+    if rest is not None:
+        return 'YIELD', (counts, limited, output.getvalue(), search.unresolved), rest
+    return 'DONE', (counts, limited, output.getvalue(), len(tasks), search.unresolved)
 
 
 def search_worker(sock, path, parameters, request_token, assist_poll, assist_enabled,
@@ -177,17 +169,14 @@ def search_worker(sock, path, parameters, request_token, assist_poll, assist_ena
             # the job result and must keep this connection in `pending`.
             connection.send(('HIT', line))
 
-        while True:
-            message = connection.recv()
-            if message is None:
-                return
+        poll = should_yield if assist_enabled else None
+        notify = notify_hit if notify_hits else None
+        while (message := connection.recv()) is not None:
             if not isinstance(message, tuple) or len(message) != 2 or message[0] != 'RUN':
                 connection.send(RuntimeError('invalid worker job'))
                 return
             try:
-                result = search_batch(message[1],
-                                      should_yield if assist_enabled else None,
-                                      assist_poll, notify_hit if notify_hits else None, slot)
+                result = search_batch(message[1], poll, assist_poll, notify, slot)
             except Exception as error:
                 connection.send(error)
                 return
@@ -250,7 +239,7 @@ class WorkerPool:
         self.request_tokens[connection].value = token
 
     def clear_request(self, connection):
-        self.request_tokens[connection].value = 0
+        self.set_request(connection, 0)
 
     def close(self, abort=False):
         error = None
@@ -260,12 +249,10 @@ class WorkerPool:
         try:
             if not abort:
                 for connection in self.connections:
-                    try:
-                        connection.send(None)
-                    except OSError as failure:
-                        error = failure
-                        abort = True
-                        break
+                    connection.send(None)
+        except OSError as failure:
+            error = failure
+            abort = True
         finally:
             try:
                 for process in self.processes:
@@ -281,5 +268,3 @@ class WorkerPool:
             raise RuntimeError("Search worker shutdown failed") from error
         if not abort and any(process.exitcode != 0 for process in self.processes):
             raise RuntimeError("Search worker exited abnormally")
-
-

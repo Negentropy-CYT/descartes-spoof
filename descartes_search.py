@@ -12,9 +12,11 @@ from __future__ import annotations
 import argparse
 import sys
 from array import array
-from bisect import bisect_right, bisect_left
+from bisect import bisect_left
+from collections import namedtuple
 from functools import lru_cache
 from math import gcd, isqrt
+from operator import attrgetter
 
 import cython
 
@@ -42,6 +44,31 @@ DEFAULT_NODE_CAP = 10**18
 # Compiled searches keep only the trial-division table; Python keeps its full table.
 PRIME_TABLE_CAP = FACTOR_TRIAL_CAP if cython.compiled else 2**32 - 1
 PRIME_CAP_LIMIT = 2**64 - 1 if cython.compiled else 2**32
+
+
+def automatic_prime_cap(bound):
+    """Bound recursive primes by the integer fifth root of bound - 1.
+
+    With at least three remaining slots, possible(x) requires x**6 < bound.
+    With two slots, d = 2*A*M - sigma(A)*(M+1) is a positive multiple of
+    four and possible(x) implies d < 4*A*M/x. Thus x < A*M, and the square
+    budget gives x**5 < A*M*x**4 < bound. Final primes are solved separately.
+    """
+    magnitude = bound - 1
+    lower = 0
+    upper = 1 << ((magnitude.bit_length() + 4) // 5)
+    while upper - lower > 1:
+        middle = (lower + upper) // 2
+        if middle**5 <= magnitude:
+            lower = middle
+        else:
+            upper = middle
+    return max(3, lower)
+
+
+# Result data crosses the search boundary without any logging or IPC policy.
+Hit = namedtuple("Hit", "square m factors")
+UnknownPrime = namedtuple("UnknownPrime", "subject p e square m")
 
 
 def require_flint():
@@ -91,11 +118,8 @@ def prime_view(primes: cython.const_uint[::1]):
     return primes
 
 
-def trial64(
-    rem: cython.ulonglong,
-    primes: cython.const_uint[::1],
-    stop: cython.uint,
-):
+@cython.ccall
+def trial64(rem: cython.ulonglong, primes: cython.const_uint[::1], stop: cython.uint):
     """Return distinct prime factors and the remainder by exact 64-bit division."""
     index: cython.Py_ssize_t
     p: cython.uint
@@ -186,6 +210,7 @@ def factor_large(n):
     return left + right, left_rem * right_rem
 
 
+@cython.ccall
 def square_obligations(a, c, known_primes):
     """Precompute certified q-powers outside the fixed core A.
 
@@ -209,30 +234,52 @@ def square_obligations(a, c, known_primes):
 
 
 def remaining_square_limit(bound, a, minimum_m, forced, obligations):
-    """Bound R=u^2 using the certified divisibility S | u*m.
+    """Bound R=u^2 using the known prime powers that must divide u*m.
 
     A full q-power is used only when q is already forced into m; otherwise
     its exponent is rounded up after division by two. All arithmetic is exact.
     """
+    return _square_limit((bound - 1) // a, minimum_m, forced, obligations)
+
+
+@cython.cfunc
+@cython.inline
+def _square_limit(node_budget, minimum_m, forced, obligations):
     required = 1
     for q, full_power, root_power in obligations:
         required *= full_power if full_power == root_power or forced % q == 0 else root_power
-    root_limit = (bound - 1) // a // required
-    return min((bound - 1) // minimum_m // a, root_limit * root_limit)
+    root_limit = node_budget // required
+    return min(node_budget // minimum_m, root_limit * root_limit)
 
 
 @cython.cfunc
 @cython.inline
 def possible(p, limit, numerator, denominator) -> cython.bint:
     p2 = p * p
-    if p2 * p2 > limit:
+    p4 = p2 * p2
+    if p4 > limit:
         return False
-    x = limit
-    count: cython.Py_ssize_t = 0
+    # The guard guarantees two divisions by p². Combine them exactly.
+    x = limit // p4
+    count: cython.Py_ssize_t = 2
     while x >= p2:
         x //= p2
         count += 1
     return numerator * pow(p, count) > denominator * pow(p - 1, count)
+
+
+@cython.cfunc
+@cython.inline
+def _fits_budget(pp, sp, budget, overlap, required, p) -> cython.bint:
+    """Check the child LCM, paying for a second gcd only on the rare path."""
+    cost = pp * sp
+    available = budget * overlap
+    return cost <= available or (required % p == 0 and cost <= available * gcd(pp, required))
+
+
+def as_fragment(task):
+    """Wrap a raw six-field subtree once. Already suspended tasks pass through."""
+    return ('T', task) if len(task) == 6 else task
 
 
 class SearchYield(Exception):
@@ -243,10 +290,11 @@ class SearchYield(Exception):
         super().__init__('search yielded remaining work')
 
 
+@cython.ccall
 def recursive_prime_limit(budget, obligations, first_child, stop):
-    """Bound the smaller of two new primes given all prime factors of C.
+    """Bound the smaller of two new primes given all factors of sigma(A).
 
-    The budget bounds D / lcm(A, C). If neither prime divides C, both
+    The budget bounds D / lcm(A, sigma(A)). If neither prime divides sigma(A), both
     squares must fit in that budget, giving the initial fourth-root bound.
     """
     upper = isqrt(isqrt(budget))
@@ -254,12 +302,12 @@ def recursive_prime_limit(budget, obligations, first_child, stop):
     for r, full_power, _ in reversed(obligations):
         if r <= upper or r < first_child:
             break
-        # The part of r^2 missing from lcm(A, C) is r^2 / gcd(r^2, C).
+        # The part of r^2 missing from the LCM is r^2 / gcd(r^2, sigma(A)).
         cost = r if full_power == r else 1
         if cost * min_larger_cost <= budget:
             candidate = r
         else:
-            # Pair r with a smaller prime outside C. Smaller divisors of C
+            # Pair r with a smaller prime outside sigma(A). Other divisors
             # are considered later in this descending scan.
             candidate = min(r, isqrt(budget // cost))
         upper = max(upper, candidate)
@@ -267,8 +315,19 @@ def recursive_prime_limit(budget, obligations, first_child, stop):
     return min(stop, upper)
 
 
+def _alias(name):
+    """Expose an old attribute name without duplicating the underlying state."""
+    return property(attrgetter(name), lambda obj, value: setattr(obj, name, value))
+
+
 @cython.cclass
 class Search:
+    """Exact DFS over odd squares.
+
+    visit(a, c, ...) always receives A and c = sigma(A). The optional pause
+    predicate is sampled only at resumable boundaries. A result callback
+    receives a Hit or UnknownPrime. Neither hook controls the arithmetic.
+    """
     bound = cython.declare(object, visibility="public")
     cap = cython.declare(object, visibility="public")
     node_cap = cython.declare(object, visibility="public")
@@ -280,12 +339,16 @@ class Search:
     open_candidates = cython.declare(object, visibility="public")
     hits = cython.declare(object, visibility="public")
     stopped = cython.declare(cython.bint, visibility="public")
-    # Optional per-worker depth slot. It is instrumentation only.
+    on_result = cython.declare(object, visibility="public")
+    # A caller can supply a one-element writable integer view for depth reporting.
     depth_slot = cython.declare(cython.int[::1], visibility="public")
-    # Optional idle-worker assistance. It does not alter any mathematical test.
-    assist_check = cython.declare(object, visibility="public")
-    assist_tick = cython.declare(cython.uint, visibility="public")
-    assist_poll = cython.declare(cython.uint, visibility="public")
+    # The caller decides when to pause. Count boundaries across tasks.
+    pause_requested = cython.declare(object, visibility="public")
+    poll_tick = cython.declare(cython.uint, visibility="public")
+    poll_interval = cython.declare(cython.uint, visibility="public")
+    assist_check = _alias("pause_requested")
+    assist_tick = _alias("poll_tick")
+    assist_poll = _alias("poll_interval")
 
     def __init__(self, bound, prime_cap, node_cap, primes=None):
         require_flint()
@@ -297,16 +360,20 @@ class Search:
             primes = prime_view(array("I", odd_primes(table_cap)))
         self.primes = primes
         self.depth_slot = array("i", [-1])
-        self.nodes = 0
-        self.open_factor = 0
+        self._reset_task()
         self.unresolved = []
-        self.open_branch = 0
-        self.open_candidates = 0
+        self.on_result = print_result
+        self.pause_requested = None
+        self.poll_tick = 0
+        self.poll_interval = 1024
+
+    @cython.cfunc
+    @cython.inline
+    def _reset_task(self):
+        # Poll phase and unresolved evidence persist across tasks.
+        self.nodes = self.hits = 0
+        self.open_factor = self.open_branch = self.open_candidates = 0
         self.stopped = False
-        self.hits = 0
-        self.assist_check = None
-        self.assist_tick = 0
-        self.assist_poll = 1024
 
     @cython.ccall
     def completion(self, a, p, e, pp, delta, certified, factors):
@@ -322,20 +389,17 @@ class Search:
                 return
             if state == "unknown":
                 self.open_candidates += 1
-                print(f"UNRESOLVED primality(p) p={p} e={e} q={q} m={m}", flush=True)
+                self.on_result(UnknownPrime("p", p, e, q, m))
                 return
         state = primality(m)
         if state == "prime":
             return
         if state == "unknown":
             self.open_candidates += 1
-            print(f"UNRESOLVED primality(m) p={p} e={e} q={q} m={m}", flush=True)
+            self.on_result(UnknownPrime("m", p, e, q, m))
             return
         self.hits += 1
-        print(
-            f"HIT D={q * m} q={q} m={m} factors={factors + ((p, 2 * e),)}",
-            flush=True,
-        )
+        self.on_result(Hit(q, m, factors + ((p, 2 * e),)))
 
     @cython.ccall
     def finish_prime(self, a, c, p, limit, factors, sigma_factor):
@@ -350,67 +414,11 @@ class Search:
             pp *= p2
             e += 1
 
-    @cython.ccall
-    def visit(self, a, c, last, factors, sigma_factors=None, new_sigma=1):
-        primes: cython.const_uint[::1]
+    @cython.cfunc
+    def _sigma_primes(self, c, sigma_factors, new_sigma, max_p,
+                      primes: cython.const_uint[::1]):
+        """Return distinct proven prime divisors and the unclassified remainder."""
         prime_index: cython.Py_ssize_t
-        prime_count: cython.Py_ssize_t
-
-        if self.nodes >= self.node_cap:
-            self.stopped = True
-            return
-        depth: cython.int = len(cython.cast(tuple, factors))
-        self.depth_slot[0] = depth
-        self.nodes += 1
-        t = 2 * a - c
-        if t <= 0:  # sigma(q)/q increases under every extension
-            return
-        # With final core q=a*r, c=sigma(a) divides a*r*m. The selected
-        # prime exponents in a are fixed and gcd(a,r*m)=1. Thus all copies
-        # of selected primes in c must fit in a, and c/gcd(a,c) divides r*m.
-        selected = gcd(a, c)
-        required = c // selected
-        lcm_prefix = a * required
-        if lcm_prefix >= self.bound or (selected != 1 and gcd(required, selected) != 1):
-            return
-        if sigma_factors is not None and factors and factors[-1][1] == 2:
-            lower = last + 2
-            scaled = lcm_prefix * lower
-            if (scaled >= self.bound
-                    or (scaled * lower >= self.bound and t * lower >= 3 * a)):
-                # Without r^2 | c, each new prime r costs at least r beyond lcm(A,c).
-                # Below lower^2 only one r^2 can follow, with r dividing c exactly
-                # once and t*r < 3*a. Since r^2 > last^2+last+1, any r with
-                # r^2 | c must divide the parent sigma.
-                for parent_prime in sigma_factors:
-                    if parent_prime > last and c % (parent_prime * parent_prime) == 0:
-                        break
-                else:
-                    return
-        # gcd(m+1,A) must fit the selected-prime exponent budget left by c.
-        remaining_selected = a // selected
-
-        primes = self.primes
-        prime_count = len(primes)
-        k = c // t
-        # A new prime p <= k makes sigma(A*p^2) > 2*A*p^2.
-        # Higher powers and later factors only increase abundancy.
-        first_child = max(last, k) + 1
-        minimum_m = max(9, 4 * ((k + 3) // 4) + 1)
-        # gcd(m,A)=1 and m is composite. Its prime factors are all at
-        # least the first odd prime not dividing A, so m >= that prime^2.
-        r = 3
-        for prime_index in range(prime_count):
-            r = primes[prime_index]
-            if a % r:
-                minimum_m = max(minimum_m, r * r)
-                break
-
-        # Factor the newest sigma component before using its forced divisors.
-        limit = (self.bound - 1) // minimum_m // a
-        max_p = isqrt(limit)
-        if max_p < first_child:
-            return
         # Reuse complete parent factors of sigma(A), factoring only the new
         # prime-power component. Fall back to the whole sigma when unresolved.
         rem = c if sigma_factors is None else new_sigma
@@ -421,7 +429,7 @@ class Search:
             sigma_primes.extend(found)
         else:
             # Larger values retain Python's arbitrary-precision arithmetic.
-            for prime_index in range(prime_count):
+            for prime_index in range(len(primes)):
                 p = primes[prime_index]
                 if p > tested_through:
                     break
@@ -444,17 +452,84 @@ class Search:
                 if rem > 1:
                     self.open_factor += 1
                     self.unresolved.append(rem)
-        sigma_primes = tuple(sorted(set(sigma_primes)))
+        return tuple(sorted(set(sigma_primes))), rem
+
+    @cython.ccall
+    def visit(self, a, c, last, factors, sigma_factors=None, new_sigma=1):
+        primes: cython.const_uint[::1]
+        prime_index: cython.Py_ssize_t
+
+        if self.nodes >= self.node_cap:
+            self.stopped = True
+            return
+        depth: cython.int = len(cython.cast(tuple, factors))
+        self.depth_slot[0] = depth
+        self.nodes += 1
+        deficit = 2 * a - c
+        if deficit <= 0:  # sigma(q)/q increases under every extension
+            return
+
+        # With final core q=a*r, c=sigma(a) divides a*r*m. The selected
+        # prime exponents in a are fixed and gcd(a,r*m)=1. Thus all copies
+        # of selected primes in c must fit in a, and c/gcd(a,c) divides r*m.
+        selected = gcd(a, c)
+        required = c // selected
+        lcm_prefix = a * required
+        if lcm_prefix >= self.bound or (selected != 1 and gcd(required, selected) != 1):
+            return
+        if sigma_factors is not None and factors and factors[-1][1] == 2:
+            lower = last + 2
+            scaled = lcm_prefix * lower
+            if (scaled >= self.bound
+                    or (scaled * lower >= self.bound and deficit * lower >= 3 * a)):
+                # Without r^2 | c, each new prime r costs at least r beyond lcm(A,c).
+                # Below lower^2 only one r^2 can follow, with r dividing c exactly
+                # once and deficit*r < 3*a. Since r^2 > last^2+last+1, any r with
+                # r^2 | c must divide the parent sigma.
+                for parent_prime in sigma_factors:
+                    if parent_prime > last and c % (parent_prime * parent_prime) == 0:
+                        break
+                else:
+                    return
+
+        # gcd(m+1,A) must fit the selected-prime exponent budget left by c.
+        remaining_selected = a // selected
+
+        primes = self.primes
+        k = c // deficit
+        # A new prime p <= k makes sigma(A*p^2) > 2*A*p^2.
+        # Higher powers and later factors only increase abundancy.
+        first_child = max(last, k) + 1
+        minimum_m = max(9, 4 * ((k + 3) // 4) + 1)
+        # gcd(m,A)=1 and m is composite. Its prime factors are all at
+        # least the first odd prime not dividing A, so m >= that prime^2.
+        r = 3
+        for prime_index in range(len(primes)):
+            r = primes[prime_index]
+            if a % r:
+                minimum_m = max(minimum_m, r * r)
+                break
+
+        # This quotient is constant as the lower bound on m increases.
+        node_budget = (self.bound - 1) // a
+        limit = node_budget // minimum_m
+        max_p = isqrt(limit)
+        if max_p < first_child:
+            return
+
+        sigma_primes, rem = self._sigma_primes(c, sigma_factors, new_sigma, max_p, primes)
         # Proven factors stay reusable even when larger than the prime table.
         next_sigma = sigma_primes if rem == 1 else None
         obligations = square_obligations(a, c, sigma_primes)
+
         # A known prime q < first_child absent from A cannot enter Q later.
-        # sigma(A) divides sigma(Q), so q^v_q(C) must divide m.
+        # sigma(A) divides sigma(Q), so the full q-power of sigma(A) divides m.
         forced = 1
         for q, full, _ in obligations:
             if q >= first_child:
                 break
             forced *= full
+
         # Consume inherited factors from the largest down as the bound tightens.
         pending = len(obligations)
         while True:
@@ -475,9 +550,7 @@ class Search:
 
             # Recompute after each newly forced factor. This only decreases
             # the remaining-core budget and can force further factors into m.
-            limit = remaining_square_limit(
-                self.bound, a, minimum_m, forced, obligations
-            )
+            limit = _square_limit(node_budget, minimum_m, forced, obligations)
             max_p = isqrt(limit)
             if max_p < 3 or max_p < first_child:
                 return
@@ -487,22 +560,17 @@ class Search:
                 pending -= 1
                 forced *= obligations[pending][1]
 
-        # For p not dividing C, delta is coprime to p and must divide A.
-        # If f(p)=delta>0, then f(p+1)-f(p)>C>=A. Moreover f(p)<0
-        # for p<=C/T and f(p)>0 for p>=floor(C/T)+2.
-        # Hence delta in (0,A] is possible only at p0 or p0+1.
-        p0 = k + 1
-        # Only one of these consecutive candidates is odd.
-        p = p0 | 1
+        # For p not dividing c = sigma(A), delta is coprime to p and must divide A.
+        # Once positive, f(p) = deficit*p² - c*(p+1) grows by more
+        # than c >= A. Only k+1 or k+2 can give 0 < f(p) <= A.
+        p = (k + 1) | 1  # The odd member of the pair.
         if p > last and p >= 3 and p <= max_p and c % p:
             self.finish_prime(a, c, p, limit, factors, False)
 
         numerator, denominator = c * (minimum_m + 1), 2 * minimum_m * a
         # No exceptional final prime and no possible recursive extension.
-        completion_cap = min(max_p, (2 * minimum_m * a - 1) // (minimum_m * t - c))
-        if completion_cap <= last and not possible(
-            last + 2, limit, numerator, denominator
-        ):
+        completion_cap = min(max_p, (denominator - 1) // (minimum_m * deficit - c))
+        if completion_cap <= last and not possible(last + 2, limit, numerator, denominator):
             return
 
         for p in sigma_primes:
@@ -513,7 +581,7 @@ class Search:
         # I(final)>=2*M/(M+1). This exact integer test is necessary.
         if possible(max(self.cap + 1, last + 2), limit, numerator, denominator):
             self.open_branch += 1
-        budget = (self.bound - 1) // lcm_prefix
+        budget = node_budget // required
         stop_p = min(self.cap, isqrt(max_p))
         if next_sigma is not None:
             stop_p = recursive_prime_limit(budget, obligations, first_child, stop_p)
@@ -564,9 +632,7 @@ class Search:
                         break
                     if not supplier_ready:
                         start = max(3, start_p, PRIME_TABLE_CAP + 1)
-                        if start > stop_p or not possible(
-                            start, limit, numerator, denominator
-                        ):
+                        if start > stop_p or not possible(start, limit, numerator, denominator):
                             break
                         primesieve_init(cython.address(supplier))
                         supplier_ready = True
@@ -606,7 +672,7 @@ class Search:
                     break
                 # A prime-range yield works even when almost no child can
                 # recurse (the heavy path is candidate scanning itself).
-                if self._should_yield():
+                if self._should_pause():
                     remainder = self._split_remaining(
                         (a, c, last, factors, sigma_factors, new_sigma),
                         limit, numerator, denominator, selected,
@@ -615,46 +681,44 @@ class Search:
                     if len(remainder) >= 2:
                         raise SearchYield(remainder)
                 p2 = p * p
-                pp, sp = p2, 1 + p + p2
-                p_next_sq = (p + 2) * (p + 2)
+                p1 = p + 1
+                pp, sp = p2, p1 + p2
+                next_odd = p + 2
+                p_next_sq = next_odd * next_odd
                 e = 1
                 # Restoring within a prime: skip exponents that were already
-                # fully processed by the original Worker.
+                # fully processed before the pause.
                 if p == start_p and start_e > 1:
                     e = start_e
                     pp = pow(p, 2 * e)
                     sp = (pow(p, 2 * e + 1) - 1) // (p - 1)
                 while pp * p_next_sq <= limit:
                     overlap = gcd(a, sp)
-                    if (selected == 1 or remaining_selected % overlap == 0) and (
-                            pp * sp <= budget * overlap or (required % p == 0 and pp * sp <= budget * overlap * gcd(pp, required))):
-                        if self._should_yield():
+                    if ((selected == 1 or remaining_selected % overlap == 0)
+                            and _fits_budget(pp, sp, budget, overlap, required, p)):
+                        if self._should_pause():
                             rest = self._split_remaining(
                                 (a, c, last, factors, sigma_factors, new_sigma),
                                 limit, numerator, denominator, selected,
-                                remaining_selected, next_sigma, p, e + 1,
-                                stop_p)
+                                remaining_selected, next_sigma, p, e + 1, stop_p)
                             if rest:
                                 child = (a * pp, c * sp, p,
                                          factors + ((p, 2 * e),), next_sigma, sp)
                                 raise SearchYield([('T', child)] + rest)
                         try:
-                            self.visit(
-                                a * pp, c * sp, p,
-                                factors + ((p, 2 * e),), next_sigma, sp
-                            )
+                            self.visit(a * pp, c * sp, p,
+                                       factors + ((p, 2 * e),), next_sigma, sp)
                         except SearchYield as y:
                             self.depth_slot[0] = depth
                             y.remaining.extend(self._split_remaining(
                                 (a, c, last, factors, sigma_factors, new_sigma),
                                 limit, numerator, denominator, selected,
-                                remaining_selected, next_sigma, p, e + 1,
-                                stop_p))
+                                remaining_selected, next_sigma, p, e + 1, stop_p))
                             raise
                         self.depth_slot[0] = depth
                     if self.stopped:
                         return
-                    sp = p2 * sp + p + 1
+                    sp = p2 * sp + p1
                     pp *= p2
                     e += 1
         finally:
@@ -663,14 +727,14 @@ class Search:
 
     @cython.cfunc
     @cython.inline
-    def _should_yield(self) -> cython.bint:
-        if self.assist_check is None:
+    def _should_pause(self) -> cython.bint:
+        if self.pause_requested is None:
             return False
-        self.assist_tick += 1
-        if self.assist_tick < self.assist_poll:
+        self.poll_tick += 1
+        if self.poll_tick < self.poll_interval:
             return False
-        self.assist_tick = 0
-        return bool(self.assist_check())
+        self.poll_tick = 0
+        return bool(self.pause_requested())
 
     @cython.ccall
     def _split_remaining(self, node, limit, numerator, denominator,
@@ -680,22 +744,36 @@ class Search:
 
         The current prime's remaining exponents are one fragment. All later
         prime candidates are divided into two integer ranges, even when no
-        recursion occurs, so workers can help with expensive candidate loops.
+        recursion occurs, so an expensive scan is resumable on its own.
         """
         result = []
-        if start_e == 1:
-            later = start_p
-        else:
+        prefix = ('C', node, limit, numerator, denominator,
+                  selected, remaining_selected, next_sigma)
+        later = start_p
+        if start_e != 1:
             p_next_sq = (start_p + 2) ** 2
             if pow(start_p, 2 * start_e) * p_next_sq <= limit:
-                result.append(('C', node, limit, numerator, denominator, selected, remaining_selected, next_sigma, start_p, start_e, start_p))
+                result.append(prefix + (start_p, start_e, start_p))
             later = start_p + 1
         if later <= stop_p:
             middle = (later + stop_p) // 2
-            result.append(('C', node, limit, numerator, denominator, selected, remaining_selected, next_sigma, later, 1, middle))
+            result.append(prefix + (later, 1, middle))
             if middle < stop_p:
-                result.append(('C', node, limit, numerator, denominator, selected, remaining_selected, next_sigma, middle + 1, 1, stop_p))
+                result.append(prefix + (middle + 1, 1, stop_p))
         return result
+
+    def start(self):
+        self.visit(1, 1, 1, ())
+
+    def visit_task(self, task):
+        """Run one subtree or continuation with its own node budget and counters."""
+        self._reset_task()
+        if len(task) == 11 and task[0] == 'C':
+            self.visit_continuation(task)
+        elif len(task) == 2 and task[0] == 'T':
+            self.visit(*task[1])
+        else:
+            self.visit(*task)
 
     @cython.ccall
     def visit_continuation(self, task):
@@ -710,26 +788,49 @@ class Search:
                            start_p, start_e, stop_p)
 
 
+class FrontierSearch(Search):
+    """Visit the prefix and emit each deferred subtree in normal DFS order."""
+
+    def __init__(self, bound, prime_cap, node_cap, primes, depth, emit_node):
+        super().__init__(bound, prime_cap, node_cap, primes)
+        self.depth = depth
+        self.emit_node = emit_node
+
+    def visit(self, a, c, last, factors, sigma_factors=None, new_sigma=1):
+        if self.stopped or self.nodes >= self.node_cap:
+            self.stopped = True
+            return
+        # Count abundant prefixes here even when they reach the cut depth.
+        if len(factors) >= self.depth and 2 * a > c:
+            self.emit_node((a, c, last, factors, sigma_factors, new_sigma))
+            return
+        super().visit(a, c, last, factors, sigma_factors, new_sigma)
+
+
+# Standalone CLI and the shared text representation of a search result.
+def format_result(result):
+    q, m = result.square, result.m
+    if isinstance(result, Hit):
+        return f"HIT D={q * m} q={q} m={m} factors={result.factors}"
+    return (f"UNRESOLVED primality({result.subject}) p={result.p} "
+            f"e={result.e} q={q} m={m}")
+
+
+def print_result(result):
+    print(format_result(result), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bound", type=int, default=DEFAULT_BOUND, help="search D < bound")
     parser.add_argument("--prime-cap", type=int, default=DEFAULT_PRIME_CAP)
     parser.add_argument("--node-cap", type=int, default=DEFAULT_NODE_CAP)
     args = parser.parse_args()
-    if (
-        args.bound < 2
-        or not 3 <= args.prime_cap < PRIME_CAP_LIMIT
-        or args.node_cap < 1
-    ):
+    if args.bound < 2 or not 3 <= args.prime_cap < PRIME_CAP_LIMIT or args.node_cap < 1:
         parser.error("invalid search limit")
     search = Search(args.bound, args.prime_cap, args.node_cap)
-    search.visit(1, 1, 1, ())
-    incomplete = (
-        search.stopped
-        or search.open_factor
-        or search.open_branch
-        or search.open_candidates
-    )
+    search.start()
+    incomplete = search.stopped or search.open_factor or search.open_branch or search.open_candidates
     status = "INCOMPLETE" if incomplete else "COMPLETE"
     print(
         f"{status} D<{args.bound} nodes={search.nodes} hits={search.hits} "
