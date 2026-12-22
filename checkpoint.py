@@ -47,7 +47,7 @@ def load(directory, identity, prefix=''):
                 matches.append(state)
             else:
                 mismatches.append(path.name)
-        except (OSError, ValueError, zlib.error, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, ValueError, zlib.error):
             invalid.append(path.name)
             continue
     if matches:

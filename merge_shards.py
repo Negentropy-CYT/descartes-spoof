@@ -1,11 +1,43 @@
 """Validate and aggregate offline search results without rerunning the search."""
-import argparse
 import json
 import os
 from pathlib import Path
-import tempfile
+import re
 
 COUNTERS = ('nodes', 'hits', 'open_factor', 'open_branch', 'open_candidates')
+
+
+def parse_owned(spec: str, shard_count: int) -> list[int]:
+    if shard_count < 1:
+        raise ValueError('Total shards must exceed 0')
+    if not spec:
+        return list(range(shard_count))
+    owned = set()
+    for part in spec.replace('，', ',').split(','):
+        match = re.fullmatch(r'(\d+)(?:\s*[:-]\s*(\d+))?', part.strip())
+        if not match:
+            raise ValueError('Expected shard IDs such as 0-3, 0:3 or 0,2,4')
+        start = int(match[1])
+        stop = int(match[2]) if match[2] else start
+        if start > stop:
+            raise ValueError('Shard range start must not exceed its end')
+        if stop >= shard_count:
+            raise ValueError('Shard ID out of range')
+        for shard in range(start, stop + 1):
+            if shard in owned:
+                raise ValueError('Duplicate shard ID')
+            owned.add(shard)
+    return sorted(owned)
+
+
+def format_owned(owned: list[int], separator: str = ',') -> str:
+    if len(owned) > 1 and owned[-1] - owned[0] + 1 == len(owned):
+        return f'{owned[0]}-{owned[-1]}'
+    return separator.join(map(str, owned))
+
+
+def owner_tag(count: int, owned: list[int]) -> str:
+    return '' if count == 1 else 's' + format_owned(owned, '_')
 
 
 def numbered_ranges(values):
@@ -84,7 +116,7 @@ def inspect_results(paths):
         try:
             record = json.loads(path.read_text(encoding='utf-8-sig'))
             _validate(record)
-        except (OSError, UnicodeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+        except (OSError, ValueError, KeyError) as exc:
             message = 'Missing field {v0}'.format(v0=exc.args[0]) if isinstance(exc, KeyError) else str(exc)
             entry['error'] = message
             errors.append(f'{path}: {message}')
@@ -141,6 +173,8 @@ def merge(paths):
 
 def save_merged(paths, output):
     """Re-read inputs and replace output atomically; never overwrite an input."""
+    import tempfile
+
     paths, output = list(map(Path, paths)), Path(output)
     for path in paths:
         if output.resolve() == path.resolve() or (output.exists() and path.exists() and os.path.samefile(output, path)):
@@ -163,6 +197,8 @@ def save_merged(paths, output):
 
 
 def main():
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('results', nargs='+', type=Path)
     parser.add_argument('--output', type=Path, default=Path('merged.json'))

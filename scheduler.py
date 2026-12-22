@@ -5,6 +5,7 @@ from collections import deque
 from bisect import bisect_right
 from functools import partial
 import json
+from math import inf
 import multiprocessing as mp
 import os
 from operator import itemgetter
@@ -15,6 +16,7 @@ import time
 import workers as base
 import checkpoint
 from run_log import RunLog
+from merge_shards import owner_tag, parse_owned
 
 COUNTERS = base.COUNTERS
 ASSIST_SPLIT_COOLDOWN = 2.0  # seconds; avoid immediately re-splitting the same donor
@@ -112,24 +114,6 @@ class CompletedRanges:
         return sum(end - start + 1 for start, end in self.ranges)
 
 
-def parse_owned(spec, shard_count):
-    if not spec:
-        return list(range(shard_count))
-    owned = []
-    for part in spec.split(','):
-        chunk = part.strip().split(':')
-        if len(chunk) == 1:
-            owned.append(int(chunk[0]))
-        elif len(chunk) == 2:
-            start, stop = map(int, chunk)
-            owned.extend(range(start, stop + 1))
-        else:
-            raise ValueError('invalid shard expression')
-    if not owned or len(owned) != len(set(owned)) or any(not 0 <= x < shard_count for x in owned):
-        raise ValueError('invalid or duplicated shard ownership')
-    return sorted(owned)
-
-
 def make_identity(args):
     return dict(format=2, bound=str(args.bound), prime_cap=args.prime_cap,
                 node_cap=str(args.node_cap), split_depth=args.split_depth,
@@ -161,13 +145,10 @@ def run(args):
     # Fail before --fresh clears checkpoints or a result is removed.
     base.require_flint()
     owned = parse_owned(args.owned, args.shards)
-    owner_tag = ''
-    if args.shards > 1:
-        contiguous = len(owned) > 1 and owned[-1] - owned[0] + 1 == len(owned)
-        owner_tag = f's{owned[0]}-{owned[-1]}' if contiguous else 's' + '_'.join(map(str, owned))
-    log = RunLog(args.output_dir, owner_tag, make_identity(args), owned, args.device_id)
+    tag = owner_tag(args.shards, owned)
+    log = RunLog(args.output_dir, tag, make_identity(args), owned, args.device_id)
     try:
-        return _run_search(args, owned, owner_tag, log)
+        return _run_search(args, owned, tag, log)
     except (KeyboardInterrupt, InterruptedError):
         log.emit('INTERRUPTED', 'INTERRUPTED: resume from last durable checkpoint; uncheckpointed work may repeat')
         raise
@@ -196,6 +177,7 @@ class Dispatch:
         self.reservations = {}
         self.cooldown = {}
         self.next_token = 0
+        self.next_assist = inf
         self.splits = self.fragments = self.helper_nodes = 0
         self.last_split_log = 0.0
 
@@ -205,9 +187,8 @@ class Dispatch:
         self.pool.submit(tasks, connection=connection)
 
     def _revoke(self, donor, delay=False):
-        item = self.reservations.pop(donor, None)
-        if item is not None:
-            receiver, _ = item
+        if donor in self.reservations:
+            receiver, _ = self.reservations.pop(donor)
             self.pool.clear_request(donor)
             self.pool.idle.append(receiver)
             if delay:
@@ -215,6 +196,7 @@ class Dispatch:
 
     def assist(self):
         # Dispatch actual work before reserving an idle worker for a request.
+        self.next_assist = inf
         idle = self.pool.idle
         while self.queue:
             if not idle and self.reservations:
@@ -225,31 +207,34 @@ class Dispatch:
             self.submit(batch_id, [task], fragment=True)
 
         now = time.monotonic()
-        for donor, (_, started) in tuple(self.reservations.items()):
-            if now - started >= self.timeout:
+        for donor, (_, expires) in tuple(self.reservations.items()):
+            if expires <= now:
                 self._revoke(donor, delay=True)
 
         # Oldest eligible job first. Break equal-time ties in pool order.
-        while idle and self.pending:
-            candidates = ((job[2], self.order[donor], donor)
-                          for donor, job in self.pending.items()
-                          if donor not in self.reservations and self.cooldown.get(donor, 0) <= now)
-            choice = min(candidates, default=None)
-            if choice is None:
-                break
-            donor = choice[2]
-            self.next_token += 1
-            self.reservations[donor] = (idle.popleft(), now)
-            self.pool.set_request(donor, self.next_token)
+        if idle:
+            eligible = sorted((job[2], self.order[d], d) for d, job in self.pending.items()
+                              if d not in self.reservations and self.cooldown.get(d, 0) <= now)
+            for _, _, donor in eligible[:len(idle)]:
+                self.next_token += 1
+                self.reservations[donor] = (idle.popleft(), now + self.timeout)
+                self.pool.set_request(donor, self.next_token)
 
-    def _add_partial(self, batch_id, counts, limited, lines, unresolved):
+        deadlines = [expires for _, expires in self.reservations.values()]
+        if idle:
+            # All remaining donors without a reservation are cooling down.
+            deadlines.extend(self.cooldown[d] for d in self.pending.keys() - self.reservations.keys())
+        self.next_assist = min(deadlines, default=inf)
+
+    def _add_partial(self, batch_id, counts, limited, lines, unresolved, replacements):
         batch = self.partial[batch_id]
         for i, value in enumerate(counts):
             batch['counts'][i] += int(value)
         batch['limited'] |= bool(limited)
         batch['lines'].extend(lines)
         batch['unresolved'].extend(unresolved)
-        batch['outstanding'] -= 1
+        # Retire exactly one job and include all its replacements, even on a nested split.
+        batch['outstanding'] += replacements - 1
         if batch['outstanding'] < 0:
             raise RuntimeError('negative outstanding fragment count')
         if batch['outstanding'] == 0:
@@ -257,32 +242,22 @@ class Dispatch:
                         batch['lines'], batch['unresolved'])
             del self.partial[batch_id]
             self.log.emit('ASSIST_END', f'ASSIST_END batch={batch_id}', batch_id=batch_id,
-                          total_assist_splits=self.splits)
+                          batch_nodes=batch['counts'][0], total_assist_splits=self.splits)
 
     def _record_split(self, connection, batch_id, remaining):
         self.queue.extend((batch_id, task) for task in remaining)
         self.splits += 1
         self.fragments += len(remaining)
-        self.cooldown[connection] = time.monotonic() + ASSIST_SPLIT_COOLDOWN
         now = time.monotonic()
+        self.cooldown[connection] = now + ASSIST_SPLIT_COOLDOWN
         if self.splits == 1 or now - self.last_split_log >= 15.0:
             self.log.emit('ASSIST_SPLIT',
                           f'ASSIST_SPLIT batch={batch_id} splits={self.splits} pieces={len(remaining)}',
                           batch_id=batch_id, splits=self.splits, pieces=len(remaining),
+                          batch_nodes_returned=self.partial[batch_id]['counts'][0],
                           queued_fragments=len(self.queue),
                           donor_pid=self.pool.connection_processes[connection].pid)
             self.last_split_log = now
-
-    def _output(self, output, expected_hits, source):
-        lines = output.splitlines()
-        hits = 0
-        for line in lines:
-            if line.startswith('HIT '):
-                self.hit_lines.add(line)
-                hits += 1
-        if hits != expected_hits:
-            raise RuntimeError(f'{source} HIT evidence/count mismatch')
-        return lines
 
     def receive(self, connection):
         try:
@@ -309,6 +284,7 @@ class Dispatch:
         batch_id, expected_size, _, fragment = self.pending.pop(connection)
         self._revoke(connection)
         self.pool.idle.append(connection)
+        self.next_assist = 0  # A worker became available. A HIT never reaches here.
 
         if len(message) != (3 if tag == 'YIELD' else 2):
             raise RuntimeError(f'invalid {tag} message')
@@ -319,26 +295,93 @@ class Dispatch:
                 raise RuntimeError('YIELD has no remaining search')
             if len(counts) != len(COUNTERS) or limited:
                 raise RuntimeError('invalid yielded accounting')
-            lines = self._output(output, counts[1], 'yielded')
-            # Replace the yielding job with all its fragments before retiring it.
             if batch_id not in self.partial:
                 self.partial[batch_id] = dict(outstanding=1, counts=[0] * len(COUNTERS),
                                               limited=False, lines=[], unresolved=[])
-            self.partial[batch_id]['outstanding'] += len(remaining)
         else:
+            remaining = ()
             counts, limited, output, batch_done, unresolved = payload
             if batch_done != expected_size or len(counts) != len(COUNTERS):
                 raise RuntimeError('invalid worker result shape')
-            lines = self._output(output, counts[1], 'worker')
 
+        lines = output.splitlines()
+        hits = [line for line in lines if line.startswith('HIT ')]
+        if len(hits) != counts[1]:
+            raise RuntimeError(f'{tag} HIT evidence/count mismatch')
+        self.hit_lines.update(hits)
         if fragment:
             self.helper_nodes += int(counts[0])
         if batch_id in self.partial:
-            self._add_partial(batch_id, counts, limited, lines, unresolved)
+            self._add_partial(batch_id, counts, limited, lines, unresolved, len(remaining))
         else:
             self.commit(batch_id, counts, limited, lines, unresolved)
-        if tag == 'YIELD':
+        if remaining:
             self._record_split(connection, batch_id, remaining)
+
+
+class SearchProgress:
+    """Commit whole batches. Live samples and unfinished fragments stay outside state."""
+
+    def __init__(self, state, ranges, log):
+        self.state, self.ranges, self.log = state, ranges, log
+        self.initial_nodes = self.saved_nodes = state['counters']['nodes']
+        self.dirty = not state['generation']  # Allow one initial empty checkpoint.
+        self.last_saved = self.last_report = self.began = time.monotonic()
+
+    def commit(self, batch_id, counts, limited, lines, unresolved):
+        state = self.state
+        self.ranges.add(batch_id)
+        for name, value in zip(COUNTERS, counts):
+            state['counters'][name] += int(value)
+        state['done_count'] += 1
+        self.dirty = True
+        state['output_lines'].extend(lines)
+        state['open_records'].extend(str(value) for value in unresolved)
+        state['limited'] |= bool(limited)
+        for line in lines:
+            if line.startswith(('OPEN_', 'UNRESOLVED ')):
+                self.log.emit('UNRESOLVED', line, batch_id=batch_id, line=line)
+
+    def save(self, directory, prefix):
+        state = self.state
+        state['ranges'] = [r.copy() for r in self.ranges.ranges]
+        state['generation'] += 1
+        checkpoint.save(directory, state, prefix)
+        self.dirty = False
+        self.saved_nodes = state['counters']['nodes']
+        self.last_saved = time.monotonic()
+        self.log.emit('CHECKPOINT', f'CHECKPOINT generation={state["generation"]} batches_done={state["done_count"]}',
+                      generation=state['generation'], batches_done=state['done_count'],
+                      counters=state['counters'])
+
+    def report(self, now, dispatch, frontier, generated):
+        self.last_report = now
+        depths, worker_nodes = dispatch.pool.sample()
+        observed = [d for d in depths if d is not None]
+        committed = self.state['counters']['nodes']
+        partial = sum(batch['counts'][0] for batch in dispatch.partial.values())
+        # Stale worker totals cannot reduce the number already known to the coordinator.
+        in_flight = max(0, self.initial_nodes + worker_nodes - committed - partial)
+        parts = dict(checkpointed=self.saved_nodes, completed_unsaved=committed - self.saved_nodes,
+                     frontier=frontier, returned_fragments=partial, in_flight=in_flight)
+        nodes, hits = sum(parts.values()), len(dispatch.hit_lines)
+        done = self.state['done_count']
+        # Count each original batch once, even if all its fragments are queued.
+        pending = dispatch.partial.keys() | {job[0] for job in dispatch.pending.values()}
+        created = done + len(pending)
+        elapsed = round(now - self.began, 3)
+        self.log.write_depths(depths)
+        self.log.emit('PROGRESS',
+                      f'PROGRESS nodes={nodes} hits={hits} batches_done={done} '
+                      f'batches_created={created} elapsed_seconds={elapsed}',
+                      depth=[min(observed), max(observed)] if observed else None,
+                      nodes=nodes, node_breakdown=parts, hits=hits, batches_done=done,
+                      batches_created=created, global_batches_created=generated,
+                      pending_batches=len(pending), active_fragments=len(dispatch.pending),
+                      queued_fragments=len(dispatch.queue), idle_workers=len(depths) - len(dispatch.pending),
+                      assisted_batches=len(dispatch.partial), assist_splits=dispatch.splits,
+                      assist_fragments=dispatch.fragments, assist_nodes=dispatch.helper_nodes,
+                      elapsed_seconds=elapsed)
 
 
 def _run_search(args, owned, owner_tag, log):
@@ -366,7 +409,7 @@ def _run_search(args, owned, owner_tag, log):
                  provisional=True, **fields)
 
     result_path.unlink(missing_ok=True)  # stale COMPLETE is never reused
-    last_saved = last_progress = began = time.monotonic()
+    progress = SearchProgress(state, ranges, log)
     assist_enabled = args.assist and args.node_cap_mode == 'unlimited'
     event = 'RESUME' if args.resume else 'START'
     log.emit(event,
@@ -382,76 +425,28 @@ def _run_search(args, owned, owner_tag, log):
              node_cap_mode=args.node_cap_mode, node_cap_effective=str(args.node_cap),
              assist_enabled=assist_enabled, assist_poll=args.assist_poll, assist_mode='dfs-continuation')
     parameters = (args.bound, args.prime_cap, args.node_cap)
+    base.initialize_search(*parameters)
     if assist_enabled:
         base.require_continuations(*parameters)
-    path = base.prime_cache(args.prime_cap)
-    base.attach_primes(path)
     generated = assigned = 0
-    root_finished = False
-
-    def progress(now):
-        nonlocal last_progress
-        last_progress = now
-        root_nodes = root.nodes if owns_frontier else 0
-        # Each returned fragment is either in partial or in a committed batch.
-        partial_nodes = sum(batch['counts'][0] for batch in dispatch.partial.values())
-        nodes = state['counters']['nodes'] + root_nodes + partial_nodes
-        hits = len(hit_lines)
-        elapsed = round(now - began, 3)
-        depths = [d if d >= 0 else None for d in pool.depths[::base.DEPTH_STRIDE]]
-        active = [d for d in depths if d is not None]
-        log.write_depths(depths)
-        log.emit('PROGRESS',
-                 f'PROGRESS nodes={nodes} hits={hits} batches_done={state["done_count"]} '
-                 f'batches_created={assigned} elapsed_seconds={elapsed}',
-                 depth=[min(active), max(active)] if active else None,
-                 nodes=nodes, hits=hits, batches_done=state['done_count'],
-                 batches_created=assigned, global_batches_created=generated,
-                 pending_batches=len({v[0] for v in dispatch.pending.values()}),
-                 active_fragments=len(dispatch.pending),
-                 idle_workers=len(pool.idle) + len(dispatch.reservations),
-                 assisted_batches=len(dispatch.partial), assist_splits=dispatch.splits,
-                 assist_fragments=dispatch.fragments, assist_nodes=dispatch.helper_nodes,
-                 elapsed_seconds=elapsed)
-
-    def snapshot():
-        nonlocal last_saved
-        # Only called from the coordinator at a completed-result boundary.
-        state['ranges'] = [r.copy() for r in ranges.ranges]
-        state['generation'] += 1
-        checkpoint.save(checkpoint_dir, state, checkpoint_prefix)
-        last_saved = time.monotonic()
-        log.emit('CHECKPOINT', f'CHECKPOINT generation={state["generation"]} batches_done={state["done_count"]}',
-                 generation=state['generation'], batches_done=state['done_count'],
-                 counters=state['counters'])
-
-    def commit_batch(batch_id, counts, limited, lines, unresolved):
-        # Only a complete original batch can enter the durable ranges.
-        ranges.add(batch_id)
-        for name, value in zip(COUNTERS, counts):
-            state['counters'][name] += int(value)
-        state['done_count'] += 1
-        state['output_lines'].extend(lines)
-        state['open_records'].extend(str(value) for value in unresolved)
-        state['limited'] |= bool(limited)
-        for line in lines:
-            if line.startswith(('OPEN_', 'UNRESOLVED ')):
-                log.emit('UNRESOLVED', line, batch_id=batch_id, line=line)
 
     def periodic():
         now = time.monotonic()
-        if now - last_saved >= args.checkpoint_seconds:
-            snapshot()
-        if now - last_progress >= args.progress_seconds:
-            progress(now)
-        if root_finished and assist_enabled:
-            dispatch.assist()
+        if progress.dirty and now >= progress.last_saved + args.checkpoint_seconds:
+            progress.save(checkpoint_dir, checkpoint_prefix)
+        if now >= progress.last_report + args.progress_seconds:
+            progress.report(now, dispatch, root.nodes if owns_frontier else 0, generated)
 
-    def collect():
-        timeout = max(0.0, min(1.0, args.checkpoint_seconds - (time.monotonic() - last_saved)))
+    def collect(assist=False):
+        deadline = min(dispatch.next_assist if assist else inf,
+                       progress.last_saved + args.checkpoint_seconds if progress.dirty else inf,
+                       progress.last_report + args.progress_seconds)
+        timeout = max(0.0, min(1.0, deadline - time.monotonic()))
         ready, _, _ = select.select(pool.connections, [], [], timeout)
         for connection in ready:
             dispatch.receive(connection)
+        if assist and time.monotonic() >= dispatch.next_assist:
+            dispatch.assist()
         periodic()
 
     def check_frontier():
@@ -464,22 +459,18 @@ def _run_search(args, owned, owner_tag, log):
         check_frontier()
         seq = generated
         generated += 1
-        if seq % args.shards not in owned_set:
-            return
-        # Count even completed batches so their IDs stay stable on resume.
-        batch_id = assigned
-        assigned += 1
-        if ranges.contains(batch_id):
-            return
-        while not pool.idle:
-            collect()
-        dispatch.submit(batch_id, batch)
+        if seq % args.shards in owned_set:
+            if not ranges.contains(assigned):
+                while not pool.idle:
+                    collect()
+                dispatch.submit(assigned, batch)
+            assigned += 1  # Preserve local IDs even when replaying completed batches.
         periodic()
 
     context = mp.get_context(args.start_method)
-    with base.WorkerPool(context, args.workers, path, parameters,
+    with base.WorkerPool(context, args.workers, parameters,
                          assist_poll=args.assist_poll, assist_enabled=assist_enabled, notify_hits=True) as pool:
-        dispatch = Dispatch(pool, log, args.assist_timeout, commit_batch, report_hit, hit_lines)
+        dispatch = Dispatch(pool, log, args.assist_timeout, progress.commit, report_hit, hit_lines)
         root = base.SplitSearch(*parameters, args.split_depth, args.chunksize, submit)
         notify = partial(report_hit, origin='frontier') if owns_frontier else None
         root.on_result = base.ResultBuffer(notify)
@@ -490,7 +481,7 @@ def _run_search(args, owned, owner_tag, log):
         if root_finished and assist_enabled:
             dispatch.assist()
         while dispatch.pending or dispatch.queue:
-            collect()
+            collect(root_finished and assist_enabled)
 
     if dispatch.partial or dispatch.reservations or dispatch.pending or dispatch.queue:
         raise RuntimeError('incomplete continuation task accounting at finish')
@@ -508,13 +499,14 @@ def _run_search(args, owned, owner_tag, log):
                 and not any(all_counts[k] for k in COUNTERS[2:]))
     status = 'COMPLETE' if complete else 'INCOMPLETE'
     # A durable generation is the only trusted resume point.
-    snapshot()
+    if progress.dirty:
+        progress.save(checkpoint_dir, checkpoint_prefix)
     report = {'status': status, 'identity': identity, 'owned': owned,
               'batches_total': generated, 'local_batches': assigned,
               'counters': all_counts, 'output_lines': all_lines,
               'open_records': state['open_records'] + ([str(x) for x in root.unresolved] if owns_frontier else []),
               'limited': limited,
-              'elapsed_seconds': round(time.monotonic() - began, 3),
+              'elapsed_seconds': round(time.monotonic() - progress.began, 3),
               'backend': base.BACKEND_NAME,
               'assist': {'splits': dispatch.splits, 'fragments': dispatch.fragments,
                          'helper_nodes': dispatch.helper_nodes}}
@@ -550,7 +542,7 @@ def main():
                         help='seconds before reassigning an unanswered work-splitting request')
     parser.add_argument('--start-method', choices=mp.get_all_start_methods(), default='spawn' if os.name == 'nt' else 'forkserver')
     parser.add_argument('--shards', type=int, default=1)
-    parser.add_argument('--owned', default='', help='e.g. 0:1 or 0,2; empty means all')
+    parser.add_argument('--owned', default='', help='e.g. 0:1, 0-1 or 0,2; empty means all')
     parser.add_argument('--checkpoint-seconds', type=int, default=900)
     parser.add_argument('--output-dir', type=Path, help='directory for logs, results and checkpoints')
     parser.add_argument('--device-id', default='', help='optional device label (default: hostname)')

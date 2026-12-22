@@ -18,6 +18,8 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from merge_shards import format_owned, owner_tag, parse_owned
+
 
 APP_DIR = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 POLL_MS = 1000
@@ -54,41 +56,10 @@ def bound_label(bound: int) -> str:
     return value
 
 
-def owned_ids(text: str, count: int) -> list[int]:
-    if count < 1:
-        raise ValueError('Total shards must exceed 0')
-    if not text.strip():
-        return list(range(count))
-    values = []
-    for item in text.split(','):
-        part = item.strip()
-        if re.fullmatch(r'\d+', part):
-            values.append(int(part))
-        elif re.fullmatch(r'\d+:\d+', part):
-            a, b = map(int, part.split(':'))
-            if b < a:
-                raise ValueError('Shard range start must not exceed its end')
-            values.extend(range(a, b + 1))
-        else:
-            raise ValueError('Shard syntax: 0:3 or 0,2,4')
-    if not values or len(set(values)) != len(values) or min(values) < 0 or max(values) >= count:
-        raise ValueError('Shard IDs are out of range or duplicated')
-    return sorted(values)
-
-
-def owner_tag(count: int, owned: list[int]) -> str:
-    if count == 1:
-        return ''
-    if len(owned) > 1 and owned == list(range(owned[0], owned[-1] + 1)):
-        return 's' + str(owned[0]) + '-' + str(owned[-1])
-    return 's' + '_'.join(map(str, owned))
-
-
-def shard_selection(text: str, count: int) -> str:
-    if not text.strip():
+def shard_selection(text: str, count: int) -> list[int]:
+    if not text:
         raise ValueError('Enter assigned shard IDs, e.g. 0-1 or 0,2.')
-    selected = owned_ids(text.replace('，', ',').replace('-', ':'), count)
-    return ','.join(map(str, selected))
+    return parse_owned(text, count)
 
 
 def make_config(bound_text, workers_text, is_sharded, shard_count_text, owned_text,
@@ -105,13 +76,14 @@ def make_config(bound_text, workers_text, is_sharded, shard_count_text, owned_te
         raise ValueError('Workers, depth, batch size and shards must be positive (workers at most 512)')
     if is_sharded and shards == 1:
         raise ValueError('Shard mode requires more than one shard')
-    selected = owned_ids(owned_text, shards) if is_sharded else [0]
+    selected = shard_selection(owned_text, shards) if is_sharded else [0]
     tag = owner_tag(shards, selected)
     out = Path(output_override.strip()) if output_override.strip() else Path('log') / bound_label(bound)
     if not out.is_absolute():
         out = APP_DIR / out
     return dict(bound=bound, workers=workers, depth=depth, chunksize=chunksize,
-                shards=shards, owned=selected, tag=tag, owned_text=owned_text.strip() if is_sharded else '',
+                shards=shards, owned=selected, tag=tag,
+                owned_text=','.join(map(str, selected)) if is_sharded else '',
                 device=device.strip(), output_dir=out.resolve())
 
 
@@ -198,29 +170,29 @@ def marker_filename(cfg: dict) -> Path:
 def friendly_event(raw_line: bytes) -> tuple[str | None, dict | None]:
     try:
         record = json.loads(raw_line.decode('utf-8'))
-        if not isinstance(record, dict):
-            return None, None
-        event = str(record.get('event', 'EVENT'))
-        stamp = str(record.get('time_utc', ''))[:19].replace('T', ' ')
-        prefix = f'[{stamp}] {event}'
-        if event == 'PROGRESS':
-            message = (f"nodes={record.get('nodes', '?')} hits={record.get('hits', '?')} "
-                       f"batches={record.get('batches_done', '?')}/{record.get('batches_created', '?')} "
-                       f"elapsed={record.get('elapsed_seconds', '?')}s")
-        elif event == 'FINISH':
-            counts = record.get('counters', {})
-            message = f"{record.get('status', '?')} nodes={counts.get('nodes', '?')} hits={counts.get('hits', '?')}"
-        elif event == 'CHECKPOINT':
-            message = f"generation={record.get('generation', '?')} batches_done={record.get('batches_done', '?')}"
-        elif event in ('START', 'RESUME'):
-            message = (f"scope={record.get('scope', '?')} device={record.get('device', '?')} "
-                       f"shards={record.get('owned_shards', [])}/{record.get('shard_count', '?')} "
-                       f"workers={record.get('workers', '?')}")
-        else:
-            message = str(record.get('line') or record.get('error') or '')
-        return prefix + ('  ' + message if message else ''), record
-    except (UnicodeError, ValueError, TypeError):
+    except ValueError:
         return None, None
+    if not isinstance(record, dict):
+        return None, None
+    event = str(record.get('event', 'EVENT'))
+    stamp = str(record.get('time_utc', ''))[:19].replace('T', ' ')
+    prefix = f'[{stamp}] {event}'
+    if event == 'PROGRESS':
+        message = (f"nodes={record.get('nodes', '?')} hits={record.get('hits', '?')} "
+                   f"batches={record.get('batches_done', '?')}/{record.get('batches_created', '?')} "
+                   f"elapsed={record.get('elapsed_seconds', '?')}s")
+    elif event == 'FINISH':
+        counts = record.get('counters', {})
+        message = f"{record.get('status', '?')} nodes={counts.get('nodes', '?')} hits={counts.get('hits', '?')}"
+    elif event == 'CHECKPOINT':
+        message = f"generation={record.get('generation', '?')} batches_done={record.get('batches_done', '?')}"
+    elif event in ('START', 'RESUME'):
+        message = (f"scope={record.get('scope', '?')} device={record.get('device', '?')} "
+                   f"shards={record.get('owned_shards', [])}/{record.get('shard_count', '?')} "
+                   f"workers={record.get('workers', '?')}")
+    else:
+        message = str(record.get('line') or record.get('error') or '')
+    return prefix + ('  ' + message if message else ''), record
 
 
 class LogTail:
@@ -470,7 +442,7 @@ class App(tk.Tk):
     def _shard_summary(self, *_):
         try:
             count = int(self.shards.get())
-            selected = shard_selection(self.owned_display.get(), count).split(',')
+            selected = shard_selection(self.owned_display.get(), count)
             self.shard_hint.set('{v0} shards total, {v1} assigned'.format(v0=count, v1=len(selected)))
         except ValueError:
             self.shard_hint.set('Check the total shard count and assigned IDs.')
@@ -500,18 +472,16 @@ class App(tk.Tk):
     def _load_preferences(self):
         try:
             data = json.loads(PREFS_FILE.read_text(encoding='utf-8'))
+            if not isinstance(data, dict):
+                return
             for name in ('bound', 'workers', 'mode', 'shards', 'owned', 'depth', 'chunksize', 'device', 'directory'):
                 if isinstance(data.get(name), str):
                     getattr(self, name).set(data[name])
-            selected = owned_ids(self.owned.get(), int(self.shards.get()))
-            if selected:
-                if len(selected) > 1 and selected == list(range(selected[0], selected[-1] + 1)):
-                    self.owned_display.set(f'{selected[0]}-{selected[-1]}')
-                else:
-                    self.owned_display.set(','.join(str(n) for n in selected))
-            self._mode_changed()
-        except (OSError, ValueError, AttributeError):
-            pass
+            selected = parse_owned(self.owned.get(), int(self.shards.get()))
+        except (OSError, ValueError):
+            return
+        self.owned_display.set(format_owned(selected))
+        self._mode_changed()
 
     def _save_preferences(self):
         try:
@@ -539,11 +509,12 @@ class App(tk.Tk):
             pass
 
     def _cfg(self):
-        if self.mode.get() == 'shard':
-            self.owned.set(shard_selection(self.owned_display.get(), int(self.shards.get())))
-        return make_config(self.bound.get(), self.workers.get(), self.mode.get() == 'shard',
-                           self.shards.get(), self.owned.get(), self.depth.get(),
-                           self.chunksize.get(), self.device.get(), self.directory.get())
+        cfg = make_config(self.bound.get(), self.workers.get(), self.mode.get() == 'shard',
+                          self.shards.get(), self.owned_display.get(), self.depth.get(),
+                          self.chunksize.get(), self.device.get(), self.directory.get())
+        if cfg['owned_text']:
+            self.owned.set(cfg['owned_text'])
+        return cfg
 
     def _engine(self):
         if getattr(sys, 'frozen', False):
@@ -708,19 +679,16 @@ class App(tk.Tk):
             if self.config_now:
                 for line, record in self.tail.poll():
                     self._line(line, record)
-                    if record and record.get('event') in ('START', 'RESUME'):
+                    event = record.get('event') if record else None
+                    if event in ('START', 'RESUME'):
                         self._show_depth()
-                        counts = record['checkpoint_counters']
-                        self._update_metrics(counts, record['checkpoint_done'])
-                    elif record and record.get('event') == 'PROGRESS':
+                        self._update_metrics(record.get('checkpoint_counters', {}), record.get('checkpoint_done'))
+                    elif event == 'PROGRESS':
                         self._show_depth(record.get('depth'))
-                        self._update_metrics({'nodes': record.get('nodes', 0),
-                                              'hits': record.get('hits', 0)},
-                                             record.get('batches_done'))
-                    elif record and record.get('event') == 'HIT_FOUND':
-                        if 'hits' in record:
-                            self._update_metrics({'hits': record['hits']})
-                    elif record and record.get('event') == 'FINISH':
+                        self._update_metrics(record, record.get('batches_done'))
+                    elif event == 'HIT_FOUND' and 'hits' in record:
+                        self._update_metrics({'hits': record['hits']})
+                    elif event == 'FINISH':
                         self._show_depth()
                         self._update_metrics(record.get('counters', {}), record.get('completed_batches'))
                         self.status.set('Search finished · {v0}'.format(v0=record.get('status', '?')))
@@ -733,8 +701,6 @@ class App(tk.Tk):
                 self.status.set('Not running · Resume or view log')
             elif self.record and active_pid(self.record) and str(self.status.get()).startswith('Not running'):
                 self.status.set('Running · PID {v0}'.format(v0=self.record['pid']))
-        except Exception as err:
-            self._line('[GUI warning] Log display error: {v0}; search is unaffected'.format(v0=type(err).__name__))
         finally:
             self.after(POLL_MS, self._tick)
 
