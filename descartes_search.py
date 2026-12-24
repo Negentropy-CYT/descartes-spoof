@@ -268,11 +268,78 @@ def possible(p, limit, numerator, denominator) -> cython.bint:
 
 @cython.cfunc
 @cython.inline
-def _fits_budget(pp, sp, budget, overlap, required, p) -> cython.bint:
-    """Check the child LCM, paying for a second gcd only on the rare path."""
-    cost = pp * sp
-    available = budget * overlap
-    return cost <= available or (required % p == 0 and cost <= available * gcd(pp, required))
+def _largest_repeat(sigma, primes, last):
+    """Largest q > last with q^2 dividing sigma. Factors are sorted."""
+    for q in reversed(primes):
+        if q <= last:
+            break
+        if sigma % (q * q) == 0:
+            return q
+    return 0
+
+
+@cython.cfunc
+def _tail_product(a, c, required, budget, limit, first, sigma_primes):
+    """Every valid p >= first divides this product. Extra divisors are harmless."""
+    # For p outside sigma(A), only p^2*q^2 with q || sigma(A) fits.
+    # Fix q^2 temporarily and apply the last-prime test to p.
+    product = required
+    first_sq = first * first
+    for q in reversed(sigma_primes):
+        if q <= first:
+            break
+        if first_sq * q > budget or first_sq * q * q > limit:
+            continue
+        sigma_q = q * q + q + 1
+        child_c = c * sigma_q
+        gap = 2 * a * q * q - child_c
+        if gap > 0:
+            product *= sigma_q
+            candidate = (child_c // gap + 1) | 1
+            if first <= candidate < q:
+                product *= candidate
+    return product
+
+
+@cython.cfunc
+@cython.inline
+def _can_extend(a, c, remaining_selected, p, power, sigma_power,
+                allowance, next_min_sq, square_factors) -> cython.bint:
+    """Check the child LCM and, for p^2 outside sigma(A), the final square."""
+    overlap = gcd(a, sigma_power)
+    if overlap > 1 and remaining_selected % overlap:
+        return False
+    cost, available = power * sigma_power, allowance * overlap
+    if cost > available:
+        return False
+    if square_factors is None or cost * next_min_sq <= available:
+        return True
+
+    # Unless a repeated q > p exists, only one q^2 can fit and q must
+    # divide the child sigma. A repeat divides c since sigma(p^2) < (p+2)^2.
+    child_c = c * sigma_power
+    if cost * (p + 2) > available:
+        return _largest_repeat(child_c, square_factors, p) != 0
+
+    child_a = a * power
+    gap = 2 * child_a - child_c
+    if gap <= 0:
+        return False
+    room = available // cost
+    for q in reversed(square_factors):
+        if q <= p:
+            break
+        if child_c % (q * q) == 0:
+            return True
+        if q <= room:
+            reduced_delta = gap * q - child_c - child_c // q
+            if 0 < reduced_delta <= child_a and child_a % reduced_delta == 0:
+                return True
+
+    # For q not dividing c, write sigma_power = q*r. The strict bound
+    # r < gap/c < r + 1 determines r without factoring sigma_power.
+    cofactor = gap // c
+    return 0 < cofactor < p and sigma_power % cofactor == 0
 
 
 def as_fragment(task):
@@ -484,10 +551,7 @@ class Search:
                 # Below lower^2 only one r^2 can follow, with r dividing c exactly
                 # once and deficit*r < 3*a. Since r^2 > last^2+last+1, any r with
                 # r^2 | c must divide the parent sigma.
-                for parent_prime in sigma_factors:
-                    if parent_prime > last and c % (parent_prime * parent_prime) == 0:
-                        break
-                else:
+                if not _largest_repeat(c, sigma_factors, last):
                     return
 
         # gcd(m+1,A) must fit the selected-prime exponent budget left by c.
@@ -620,6 +684,10 @@ class Search:
             return
         required = c // selected
         budget = (self.bound - 1) // (a * required)
+        # Unknown factors disable both the tail filter and the extra q cost.
+        last_repeat = stop_p + 1 if next_sigma is None else _largest_repeat(c, next_sigma, last)
+        tail_cutoff = max(isqrt(isqrt(budget)), last_repeat)
+        tail_product = None
         try:
             while group_left or not last_group:
                 if prime_index < prime_count:
@@ -678,36 +746,47 @@ class Search:
                         start_e if p == start_p else 1, stop_p)
                     if len(remainder) >= 2:
                         raise SearchYield(remainder)
-                p2 = p * p
-                p1 = p + 1
-                pp, sp = p2, p1 + p2
-                next_odd = p + 2
-                p_next_sq = next_odd * next_odd
-                e = 1
-                # Restoring within a prime: skip exponents that were already
-                # fully processed before the pause.
-                if p == start_p and start_e > 1:
-                    e = start_e
-                    pp = pow(p, 2 * e)
-                    sp = (pow(p, 2 * e + 1) - 1) // (p - 1)
-                if pp * p_next_sq > limit:
+                if p > tail_cutoff:
+                    if tail_product is None:
+                        # Use the parent bound even on a resumed subrange.
+                        first = max(tail_cutoff, last, c // (2 * a - c)) + 1
+                        tail_product = _tail_product(a, c, required, budget, limit,
+                                                     first, next_sigma)
+                    if tail_product % p:
+                        continue
+
+                p_sq, next_min = p * p, p + 2
+                next_min_sq = next_min * next_min
+                power_limit = limit // next_min_sq
+                in_sigma = required % p == 0
+                if not in_sigma:
+                    # A later prime costs at least p+2 unless its square divides c.
+                    next_cost = next_min if p >= last_repeat else 1
+                    power_limit = min(power_limit, budget // next_cost)
+                # Resuming at exponent 2e uses the same bound as a fresh scan.
+                e = start_e if p == start_p else 1
+                power = p_sq if e == 1 else pow(p_sq, e)
+                if power > power_limit:
                     continue
+                p_plus_one = p + 1
+                sigma_power = p_sq + p_plus_one if e == 1 else (power * p - 1) // (p - 1)
                 while True:
-                    overlap = gcd(a, sp)
-                    if ((selected == 1 or remaining_selected % overlap == 0)
-                            and _fits_budget(pp, sp, budget, overlap, required, p)):
+                    allowance = budget * gcd(required, power) if in_sigma else budget
+                    square_factors = next_sigma if e == 1 and not in_sigma else None
+                    if _can_extend(a, c, remaining_selected, p, power, sigma_power,
+                                   allowance, next_min_sq, square_factors):
                         if self._should_pause():
                             rest = self._split_remaining(
                                 (a, c, last, factors, sigma_factors, new_sigma),
                                 limit, numerator, denominator, selected,
                                 remaining_selected, next_sigma, p, e + 1, stop_p)
                             if rest:
-                                child = (a * pp, c * sp, p,
-                                         factors + ((p, 2 * e),), next_sigma, sp)
+                                child = (a * power, c * sigma_power, p,
+                                         factors + ((p, 2 * e),), next_sigma, sigma_power)
                                 raise SearchYield([('T', child)] + rest)
                         try:
-                            self.visit(a * pp, c * sp, p,
-                                       factors + ((p, 2 * e),), next_sigma, sp)
+                            self.visit(a * power, c * sigma_power, p,
+                                       factors + ((p, 2 * e),), next_sigma, sigma_power)
                         except SearchYield as y:
                             self.depth_slot[0] = depth
                             y.remaining.extend(self._split_remaining(
@@ -718,10 +797,10 @@ class Search:
                         self.depth_slot[0] = depth
                     if self.stopped:
                         return
-                    pp *= p2
-                    if pp * p_next_sq > limit:
+                    power *= p_sq
+                    if power > power_limit:
                         break
-                    sp = p2 * sp + p1
+                    sigma_power = p_sq * sigma_power + p_plus_one
                     e += 1
         finally:
             if cython.compiled and supplier_ready:
