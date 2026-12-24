@@ -31,16 +31,16 @@ SECONDARY_FONT = ('Segoe UI', 11)
 
 
 def parse_bound(raw: str) -> int:
-    """Accept decimal integers and exact powers of ten (1e70)."""
+    """Accept decimal integers and bounds such as 2e70."""
     value = raw.strip().replace('_', '')
-    match = re.fullmatch(r'1[eE](\d{1,3})', value)
+    match = re.fullmatch(r'([1-9])[eE](\d{1,3})', value)
     if match:
-        exponent = int(match.group(1))
+        coefficient, exponent = map(int, match.groups())
         if exponent < 1:
             raise ValueError('Search bound must exceed 1')
         if exponent > 300:
             raise ValueError('Exponent must not exceed 300')
-        return 10 ** exponent
+        return coefficient * 10 ** exponent
     if not re.fullmatch(r'[0-9]+', value):
         raise ValueError('Enter a positive integer or a bound such as 1e70')
     if len(value) > 301:
@@ -53,9 +53,7 @@ def parse_bound(raw: str) -> int:
 
 def bound_label(bound: int) -> str:
     value = str(bound)
-    if len(value) >= 2 and value[0] == '1' and set(value[1:]) == {'0'}:
-        return '1e' + str(len(value) - 1)
-    return value
+    return f'{value[0]}e{len(value) - 1}' if set(value[1:]) == {'0'} else value
 
 
 def shard_selection(text: str, count: int) -> list[int]:
