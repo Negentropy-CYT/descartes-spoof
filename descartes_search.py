@@ -243,7 +243,6 @@ def remaining_square_limit(bound, a, minimum_m, forced, obligations):
 
 
 @cython.cfunc
-@cython.inline
 def _square_limit(node_budget, minimum_m, forced, obligations):
     required = 1
     for q, full_power, root_power in obligations:
@@ -253,7 +252,6 @@ def _square_limit(node_budget, minimum_m, forced, obligations):
 
 
 @cython.cfunc
-@cython.inline
 def possible(p, limit, numerator, denominator) -> cython.bint:
     p2 = p * p
     p4 = p2 * p2
@@ -692,7 +690,9 @@ class Search:
                     e = start_e
                     pp = pow(p, 2 * e)
                     sp = (pow(p, 2 * e + 1) - 1) // (p - 1)
-                while pp * p_next_sq <= limit:
+                if pp * p_next_sq > limit:
+                    continue
+                while True:
                     overlap = gcd(a, sp)
                     if ((selected == 1 or remaining_selected % overlap == 0)
                             and _fits_budget(pp, sp, budget, overlap, required, p)):
@@ -718,8 +718,10 @@ class Search:
                         self.depth_slot[0] = depth
                     if self.stopped:
                         return
-                    sp = p2 * sp + p1
                     pp *= p2
+                    if pp * p_next_sq > limit:
+                        break
+                    sp = p2 * sp + p1
                     e += 1
         finally:
             if cython.compiled and supplier_ready:

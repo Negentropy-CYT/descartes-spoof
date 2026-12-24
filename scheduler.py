@@ -370,18 +370,17 @@ class SearchProgress:
         pending = dispatch.partial.keys() | {job[0] for job in dispatch.pending.values()}
         created = done + len(pending)
         elapsed = round(now - self.began, 3)
-        self.log.write_depths(depths)
+        stats = dict(global_batches_created=generated, **parts)
+        if dispatch.partial:
+            stats.update(assisted_batches=len(dispatch.partial), active_fragments=len(dispatch.pending),
+                         queued_fragments=len(dispatch.queue), assist_splits=dispatch.splits,
+                         assist_fragments=dispatch.fragments, assist_nodes=dispatch.helper_nodes)
         self.log.emit('PROGRESS',
                       f'PROGRESS nodes={nodes} hits={hits} batches_done={done} '
                       f'batches_created={created} elapsed_seconds={elapsed}',
-                      depth=[min(observed), max(observed)] if observed else None,
-                      nodes=nodes, node_breakdown=parts, hits=hits, batches_done=done,
-                      batches_created=created, global_batches_created=generated,
-                      pending_batches=len(pending), active_fragments=len(dispatch.pending),
-                      queued_fragments=len(dispatch.queue), idle_workers=len(depths) - len(dispatch.pending),
-                      assisted_batches=len(dispatch.partial), assist_splits=dispatch.splits,
-                      assist_fragments=dispatch.fragments, assist_nodes=dispatch.helper_nodes,
-                      elapsed_seconds=elapsed)
+                      nodes=nodes, hits=hits, depth=[min(observed), max(observed)] if observed else None,
+                      batches_done=done, batches_created=created, elapsed_seconds=elapsed,
+                      stats=stats, depths=depths)
 
 
 def _run_search(args, owned, owner_tag, log):

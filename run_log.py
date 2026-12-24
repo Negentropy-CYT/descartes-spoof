@@ -30,8 +30,8 @@ class RunLog:
         self.console = sys.stdout
         self._file = None
         self._warned = False
-        self._depth_started = False
-        self._depth_failed = False
+        self._samples_started = set()
+        self._samples_failed = set()
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # Append: never truncate or read existing bytes, including broken log lines.
@@ -53,33 +53,37 @@ class RunLog:
             self._warned = True
             self._console(f'LOG_WARNING file logging unavailable ({type(error).__name__}); computation continues')
 
-    def emit(self, event, message, **fields):
+    def emit(self, event, message, *, stats=None, depths=None, **fields):
         """A complete single-line event. Logging failures cannot abort computation."""
         self._console(message)
+        stamp = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        if event in ('START', 'RESUME'):
+            self._write_sample('stats', stamp, event=event, session_id=self.session)
+        elif stats is not None:
+            self._write_sample('stats', stamp, **stats)
+            self._write_sample('depth', stamp, session_id=self.session, depths=depths)
         if self._file is None:
             return
         try:
-            record = {'time_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
-                      'event': event, **self.metadata, **fields}
+            metadata = {} if event in ('PROGRESS', 'CHECKPOINT') else self.metadata
+            record = {'time_utc': stamp, 'event': event, **metadata, **fields}
             self._file.write(json.dumps(record, ensure_ascii=False, separators=(',', ':'), default=str) + '\n')
             self._file.flush()  # No fsync: logs do not carry durable search state.
         except Exception as error:
             self._file_failed(error)
 
-    def write_depths(self, depths):
-        if self._depth_failed:
+    def _write_sample(self, name, stamp, **fields):
+        if name in self._samples_failed:
             return
         try:
-            record = dict(time_utc=datetime.now(timezone.utc).isoformat(timespec='seconds'),
-                          session_id=self.session, depths=depths)
-            with self.path.with_suffix('.depth.log').open('a', encoding='utf-8') as output:
-                if not self._depth_started:
+            with self.path.with_suffix(f'.{name}.log').open('a', encoding='utf-8') as output:
+                if name not in self._samples_started:
                     output.write('\n')  # Separate sessions even after a truncated write.
-                output.write(json.dumps(record, separators=(',', ':')) + '\n')
-            self._depth_started = True
+                    self._samples_started.add(name)
+                output.write(json.dumps({'time_utc': stamp, **fields}, separators=(',', ':')) + '\n')
         except OSError as error:
-            self._depth_failed = True
-            self._console(f'LOG_WARNING depth logging unavailable ({type(error).__name__})')
+            self._samples_failed.add(name)
+            self._console(f'LOG_WARNING {name} logging unavailable ({type(error).__name__})')
 
     def close(self):
         if self._file is not None:

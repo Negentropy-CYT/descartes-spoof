@@ -24,8 +24,10 @@ from merge_shards import format_owned, owner_tag, parse_owned
 APP_DIR = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 POLL_MS = 1000
 PREFS_FILE = APP_DIR / 'desktop_settings.json'
-VIEW_LINES = 800
-READ_LIMIT = 128 * 1024
+VIEW_LINES = 1000
+READ_LIMIT = 256 * 1024
+CONTROL_FONT = ('Segoe UI', 12)
+SECONDARY_FONT = ('Segoe UI', 11)
 
 
 def parse_bound(raw: str) -> int:
@@ -300,26 +302,25 @@ class App(tk.Tk):
         style.configure('Section.TLabel', font=('Segoe UI', 11, 'bold'))
         style.configure('Value.TLabel', font=('Segoe UI', 23, 'bold'), foreground='#162b49')
         style.configure('TEntry', padding=6, fieldbackground='#f8fafc', bordercolor='#dce3ed')
-        style.configure('TButton', padding=(10, 6))
-        style.configure('Primary.TButton', font=('Segoe UI', 10, 'bold'))
-        style.configure('TRadiobutton', background='white', padding=(0, 3))
-        style.configure('TCheckbutton', background='white', padding=(0, 4))
+        style.configure('TButton', font=CONTROL_FONT, padding=(10, 6))
+        style.configure('Primary.TButton', font=(*CONTROL_FONT, 'bold'))
+        for control in ('TRadiobutton', 'TCheckbutton'):
+            style.configure(control, font=CONTROL_FONT, background='white', padding=(0, 3))
 
         outer = tk.Frame(self, background='#eef2f7')
-        outer.pack(fill='both', expand=True, padx=20, pady=18)
+        outer.pack(fill='both', expand=True, padx=20, pady=(6, 18))
         outer.columnconfigure(1, weight=1)
         outer.rowconfigure(1, weight=1)
         header = tk.Frame(outer, background='#eef2f7')
-        header.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 16))
-        tk.Label(header, text='Spoof Search', font=('Segoe UI', 23, 'bold'), bg='#eef2f7', fg='#14243b').pack(side='left')
+        header.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 4))
+        tk.Label(header, text='Spoof Search', font=('Segoe UI', 24, 'bold'), bg='#eef2f7', fg='#14243b').pack(side='left')
         panel = ttk.Frame(outer, width=320, padding=16)
         panel.grid(row=1, column=0, sticky='nsew', padx=(0, 16))
         panel.grid_propagate(False)
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(1, weight=1)
-        ttk.Label(panel, text='Search settings', style='Section.TLabel').grid(row=0, column=0, sticky='w', pady=(0, 12))
+        panel.rowconfigure(0, weight=1)
         viewport = ttk.Frame(panel)
-        viewport.grid(row=1, column=0, sticky='nsew')
+        viewport.grid(row=0, column=0, sticky='nsew')
         viewport.columnconfigure(0, weight=1)
         viewport.rowconfigure(0, weight=1)
         self.settings_canvas = tk.Canvas(viewport, background='white', highlightthickness=0, width=260)
@@ -334,33 +335,38 @@ class App(tk.Tk):
         self.bind('<MouseWheel>', self._scroll_settings, add='+')
         self._field(self.settings, 'Search bound', self.bound)
         self._field(self.settings, 'Workers', self.workers)
-        ttk.Label(self.settings, text='Search mode', style='Section.TLabel').pack(anchor='w', pady=(16, 4))
+        ttk.Label(self.settings, text='Search mode', font=CONTROL_FONT).pack(anchor='w', pady=(16, 4))
         ttk.Radiobutton(self.settings, text='Full search', variable=self.mode, value='full', command=self._mode_changed).pack(anchor='w')
         ttk.Radiobutton(self.settings, text='Offline shards', variable=self.mode, value='shard', command=self._mode_changed).pack(anchor='w')
         self.shard_frame = ttk.Frame(self.settings)
         self._field(self.shard_frame, 'Total shards', self.shards)
         self._field(self.shard_frame, 'Assigned shard IDs', self.owned_display)
-        ttk.Label(self.shard_frame, text='IDs start at 0, e.g. 0-1 or 0,2', style='Muted.TLabel', wraplength=250).pack(anchor='w', pady=(5, 0))
+        ttk.Label(self.shard_frame, text='IDs start at 0, e.g. 0-1 or 0,2', font=SECONDARY_FONT,
+                  style='Muted.TLabel', wraplength=250).pack(anchor='w', pady=(5, 0))
         ttk.Label(self.shard_frame, textvariable=self.shard_hint, style='Muted.TLabel', wraplength=250).pack(anchor='w', pady=(4, 0))
         self.shards.trace_add('write', self._shard_summary)
         self.owned_display.trace_add('write', self._shard_summary)
         self._shard_summary()
         self.show_advanced = tk.BooleanVar(value=False)
         self.advanced_toggle = ttk.Checkbutton(self.settings, text='Advanced settings', variable=self.show_advanced, command=self._toggle_advanced)
-        self.advanced_toggle.pack(anchor='w', pady=(12, 0))
+        self.advanced_toggle.pack(anchor='w')
         self.advanced_frame = ttk.Frame(self.settings)
         self._field(self.advanced_frame, 'Split depth', self.depth)
         self._field(self.advanced_frame, 'Subtrees per batch', self.chunksize)
         self._field(self.advanced_frame, 'Device label', self.device)
-        self.output_section = ttk.Frame(self.settings)
-        self.output_section.pack(fill='x', pady=(12, 0))
-        self._field(self.output_section, 'Output directory', self.directory)
-        ttk.Label(self.output_section, text='Leave blank for the default directory', style='Muted.TLabel', wraplength=250).pack(anchor='w', pady=(3, 5))
-        ttk.Button(self.output_section, text='Browse…', command=self._choose_folder).pack(anchor='e')
+        output = self.output_section = ttk.Frame(self.settings)
+        output.pack(fill='x', pady=(10, 0))
+        output.columnconfigure(0, weight=1)
+        ttk.Separator(output).grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
+        ttk.Label(output, text='Output directory', font=CONTROL_FONT).grid(row=1, column=0, sticky='w', pady=(0, 4))
+        ttk.Button(output, text='Browse…', command=self._choose_folder).grid(row=1, column=1, sticky='e', padx=(8, 0), pady=(0, 4))
+        ttk.Entry(output, textvariable=self.directory, font=CONTROL_FONT).grid(row=2, column=0, columnspan=2, sticky='ew')
+        ttk.Label(output, text='Leave blank for the default directory', font=SECONDARY_FONT,
+                  style='Muted.TLabel', wraplength=250).grid(row=3, column=0, columnspan=2, sticky='w', pady=(3, 5))
         self._mode_changed()
 
         actions = ttk.Frame(panel)
-        actions.grid(row=2, column=0, sticky='ew', pady=(12, 0))
+        actions.grid(row=1, column=0, sticky='ew', pady=(12, 0))
         actions.columnconfigure((0, 1), weight=1)
         ttk.Separator(actions).grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 12))
         self.start_button = ttk.Button(actions, text='Start new search', style='Primary.TButton', command=lambda: self._start('fresh'))
@@ -382,8 +388,10 @@ class App(tk.Tk):
         for index, (key, label) in enumerate([('nodes', 'Reported nodes'), ('depth', 'Depth'), ('hits', 'Hits found'), ('batches', 'Completed batches')]):
             cards.columnconfigure(index, weight=1, uniform='metric')
             card = ttk.Frame(cards, padding=(12, 12))
-            card.grid(row=0, column=index, sticky='ew', padx=(0 if index == 0 else 4, 0 if index == 3 else 4))
-            ttk.Label(card, text=label, style='Muted.TLabel').pack(anchor='w')
+            card.grid(row=0, column=index, sticky='nsew', padx=(0 if index == 0 else 4, 0 if index == 3 else 4))
+            heading = ttk.Label(card, text=label, style='Muted.TLabel', font=CONTROL_FONT)
+            heading.pack(fill='both', expand=True)
+            heading.bind('<Configure>', lambda event: event.widget.configure(wraplength=event.width - 4))
             if key == 'depth':
                 row = ttk.Frame(card)
                 row.pack(anchor='w', pady=(4, 0))
@@ -398,7 +406,7 @@ class App(tk.Tk):
         events.rowconfigure(2, weight=1)
         toolbar = ttk.Frame(events)
         toolbar.grid(row=0, column=0, sticky='ew')
-        ttk.Label(toolbar, text='Run events', style='Section.TLabel').pack(side='left')
+        ttk.Label(toolbar, text='Run events', font=SECONDARY_FONT).pack(side='left')
         ttk.Button(toolbar, text='Open folder', command=self._open_folder).pack(side='right')
         ttk.Button(toolbar, text='Clear view', command=self._clear_events).pack(side='right', padx=(0, 8))
         self.source_label = ttk.Label(events, textvariable=self.log_source, style='Muted.TLabel')
@@ -411,12 +419,12 @@ class App(tk.Tk):
         self.log.grid(row=2, column=0, sticky='nsew')
         for tag, color in [('hit', '#087443'), ('error', '#bd3344'), ('finish', '#175ac2'), ('muted', '#768499')]:
             self.log.tag_configure(tag, foreground=color)
-        ttk.Label(events, text='Latest 800 lines', style='Muted.TLabel').grid(row=3, column=0, sticky='w', pady=(10, 0))
+        ttk.Label(events, text='Latest 1000 lines', style='Muted.TLabel').grid(row=3, column=0, sticky='w', pady=(10, 0))
 
     @staticmethod
     def _field(parent, label, variable):
-        ttk.Label(parent, text=label).pack(anchor='w', pady=(7, 4))
-        ttk.Entry(parent, textvariable=variable).pack(fill='x')
+        ttk.Label(parent, text=label, font=CONTROL_FONT).pack(anchor='w', pady=(7, 4))
+        ttk.Entry(parent, textvariable=variable, font=CONTROL_FONT).pack(fill='x')
 
     def _scroll_settings(self, event):
         x, y = self.winfo_pointerx(), self.winfo_pointery()
