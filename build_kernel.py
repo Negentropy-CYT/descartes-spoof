@@ -9,14 +9,15 @@ project = Path(__file__).resolve().parent
 toolchain = Path(os.environ['SPOOF_TOOLCHAIN']).resolve()
 os.environ['PATH'] = str(toolchain/'w64devkit/bin') + os.pathsep + os.environ['PATH']
 os.chdir(project)
-python_include = Path(sysconfig.get_paths()['include']).resolve()
-home = Path.home().resolve()
+python_include = Path(sysconfig.get_paths()['include'])
+# GCC uses the last matching prefix. Map both paths when Python uses a junction.
 extra_compile_args = [
     '-O3',
+    f'-ffile-prefix-map={Path.home().resolve()}=.',
     f'-ffile-prefix-map={project}=.',
     f'-ffile-prefix-map={toolchain}=.',
     f'-ffile-prefix-map={python_include}=.',
-    f'-ffile-prefix-map={home}=.',
+    f'-ffile-prefix-map={python_include.resolve()}=.',
 ]
 extension = Extension('descartes_search', ['descartes_search.py'], language='c++',
     include_dirs=[str(toolchain/'build/primesieve/source/include')],

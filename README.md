@@ -1,6 +1,6 @@
 # descartes-spoof
 
-`descartes-spoof` performs a bounded exact search for positive odd spoofs of the classical form. Given a numerical upper bound, it tests whether any solutions other than Descartes' example exist below that bound. The program enumerates the prime factorizations of the square part, solves the perfect number equation for the unique remaining factor, and uses mathematical pruning to eliminate impossible branches. It supports multiple worker processes, sharded execution, and checkpoint recovery. Results record hits, search status, and unresolved cases. The current implementation has completed an exhaustive search below `10^68` and found no solutions other than Descartes' example.
+`descartes-spoof` performs a bounded exact search for positive odd spoofs of the classical form. Given a numerical upper bound, it tests whether any solutions other than Descartes' example exist below that bound. The program enumerates the prime factorizations of the square part, solves the perfect number equation for the unique remaining factor, and uses mathematical pruning to eliminate impossible branches. It supports multiple worker processes, sharded execution, and checkpoint recovery. Results record hits, search status, and unresolved cases. An earlier exhaustive search found only Descartes' example for `D < 10^70`.
 
 A perfect number is a positive integer `N` satisfying `σ(N)=2N`, where `σ` denotes the sum of the positive divisors; for example, `σ(6)=1+2+3+6=12=2×6`. All known perfect numbers are even, and the existence of odd perfect numbers remains an open problem.
 
@@ -184,32 +184,36 @@ The native 64-bit `primesieve` iterator requires the prime cap to be less than `
 
 ## Output and recovery
 
-By default, output is written to `log/<bound>/`:
+A full search writes to `log/<bound>/` by default.
 
 ```text
 log/1e60/
   run.log
+  run.stats.log
   run.depth.log
   result.json
   A.ckpt
   B.ckpt
 ```
 
-- `run.log`: one JSON event per line, recording startup, progress, checkpoints, work splits for assistance, hits, and completion;
-- `run.depth.log`: per-progress samples of each worker's current selected-prime depth; this is instrumentation only and is not used for recovery;
-- `result.json`: the authoritative result, including status, counters, batch counts, hit lines, and unresolved records.
+- `run.log` records JSON events and progress summaries (every 30 seconds by default).
+- `run.stats.log` records the node breakdown, global batch count, and assistance statistics during work splits.
+- `run.depth.log` records each worker's search depth.
+- `result.json` contains the final status, counters, batch counts, hits, and unresolved cases.
+
+`Reported nodes` includes nodes from completed batches, the frontier, returned fragments, and sampled work in progress (`in_flight`). Samples do not affect checkpoints or final counts.
 
 To guard against interrupted writes, checkpoints alternate between two files, A and B. Each write replaces the older file, while the other retains the previous complete state. During recovery, the program verifies the CRC32 checksum and the search parameters; if validation fails, recovery falls back to the other file.
 
-`HIT_FOUND` is written as soon as a solution is found and is included in the interface's `Hits found` count. `provisional=true` indicates that the hit may not yet have been saved in a checkpoint; the hit lines in `result.json` determine the final result. `Reported nodes` includes nodes from committed batches, frontier nodes, and nodes from fragments that have already returned within unfinished batches.
+The GUI counts each `HIT_FOUND` immediately. A hit marked `provisional=true` may not yet be checkpointed. Use `result.json` for confirmed hits.
 
-A complete search of the specified range requires `status == "COMPLETE"` and zero values for `open_factor`, `open_branch`, and `open_candidates`. If these conditions hold and the hit count is zero, there are no spoofs with composite `m` in that range.
+A complete search requires `status == "COMPLETE"` and zero values for `open_factor`, `open_branch`, and `open_candidates`. For a sharded search, merge all shards to confirm full coverage.
 
 When resuming, keep the bound, prime cap, node cap, split depth, batch size, shard assignment, and output directory unchanged; the worker count may be changed. Batches that were in progress are recomputed in full, so an interruption may require repeating more than one checkpoint interval's worth of work. Each output directory should be used by only one coordinator process.
 
 ## Desktop interface and shard merging
 
-Double-click `start_gui.cmd` to open the desktop interface. The interface reads the logs once per second. Closing the window leaves the search process running. Terminating a search stops its entire process tree; the next run can resume from a valid checkpoint.
+Double-click `start_gui.cmd` to open the desktop interface. The interface checks the main log once per second. Closing the window leaves the search process running. Terminating a search stops its entire process tree; the next run can resume from a valid checkpoint.
 
 The **Depth** card shows the minimum and maximum selected-prime depth reported by the workers at the latest progress sample. Each worker keeps its last reading between tasks; a worker that has not reported yet is omitted from the range. Per-worker samples are written to `run.depth.log`.
 

@@ -53,7 +53,7 @@ Assert-LicenseMatch '*\gcc\COPYING.RUNTIME'
 
 $pyd = Join-Path $PSScriptRoot '.runtime\compiled\descartes_search.cp311-win_amd64.pyd'
 if (!(Test-Path -LiteralPath $pyd)) { throw "Missing Windows native kernel: $pyd" }
-$nativeCheck = "import sys; sys.path.insert(0, r'" + (Join-Path $PSScriptRoot '.runtime\compiled') + "'); import descartes_search as c; assert hasattr(c.Search(10**26,10000,10**26+1), 'visit_continuation') and hasattr(c.Search(10**26,10000,10**26+1), 'assist_check')"
+$nativeCheck = "import sys; sys.path.insert(0, r'" + (Join-Path $PSScriptRoot '.runtime\compiled') + "'); import descartes_search as c; assert hasattr(c.Search(10**26,10000,10**26+1), 'visit_continuation') and hasattr(c.Search(10**26,10000,10**26+1), 'pause_requested')"
 & $py -B -c $nativeCheck
 if ($LASTEXITCODE -ne 0) { throw 'Rebuild native kernel first: .\build.ps1; stale .pyd cannot release DFS continuations.' }
 
