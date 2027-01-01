@@ -251,19 +251,25 @@ def _square_limit(node_budget, minimum_m, forced, obligations):
     return min(node_budget // minimum_m, root_limit * root_limit)
 
 
+_BOUND_PRIMES = odd_primes(999) + [1000]  # 1000 is a bound, never a candidate.
+_NEXT_BOUND = tuple(_BOUND_PRIMES[bisect_left(_BOUND_PRIMES, p)] for p in range(1001))
+
+
 @cython.cfunc
 def possible(p, limit, numerator, denominator) -> cython.bint:
-    p2 = p * p
-    p4 = p2 * p2
-    if p4 > limit:
-        return False
-    # The guard guarantees two divisions by p². Combine them exactly.
-    x = limit // p4
-    count: cython.Py_ssize_t = 2
-    while x >= p2:
-        x //= p2
-        count += 1
-    return numerator * pow(p, count) > denominator * pow(p - 1, count)
+    """Use at least two factors. Repeat p beyond the table or its 320-bit budget."""
+    ordered: cython.bint = p < 1000 and limit < (1 << 320)
+    q = _NEXT_BOUND[p] if ordered else p
+    top, bottom = q, q - 1  # finish_prime handles one prime. Test from the second.
+    while True:
+        if ordered and q < 1000:
+            q = _NEXT_BOUND[q + 1]
+        top *= q
+        if top * top > limit:
+            return False
+        bottom *= q - 1
+        if numerator * top > denominator * bottom:
+            return True
 
 
 @cython.cfunc
